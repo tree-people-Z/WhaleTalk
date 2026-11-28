@@ -89,3 +89,21 @@ class SubprocessModeTests(unittest.TestCase):
             text = transcriber._transcribe_via_subprocess(Path('audio.wav'), 60)
         self.assertEqual(text, '子进程转写结果')
         self.assertFalse(Path(written['path']).exists())
+
+
+    def test_empty_transcript_is_not_treated_as_failure(self):
+        import json
+        from unittest.mock import patch
+        from core.audio_transcriber import LocalAudioTranscriber as T
+
+        transcriber = T(use_subprocess=True)
+
+        def fake_run(command, **kwargs):
+            path = command[command.index('--result') + 1]
+            Path(path).write_text(json.dumps({'ok': True, 'text': ''}), encoding='utf-8')
+            return type('R', (), {'returncode': 0})()
+
+        with patch('core.audio_transcriber.subprocess.run', side_effect=fake_run),                 patch('core.audio_transcriber.sys.executable', 'WhaleTalk.exe'):
+            result = transcriber._transcribe_via_subprocess(Path('audio.wav'), 60)
+        # 成功但无语音 -> 空字符串（不是 None），调用方不会再退回进程内加载模型
+        self.assertEqual(result, '')

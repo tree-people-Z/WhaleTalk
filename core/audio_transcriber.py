@@ -216,7 +216,9 @@ class LocalAudioTranscriber:
                 f"本地语音识别完成（子进程，退出码 {completed.returncode}），"
                 f"文本长度: {len(text)}"
             )
-            return text or None
+            # 空字符串 = 子进程成功但没识别到语音；None 才表示失败。
+            # 若这里把空结果当成失败，调用方会退回进程内识别、重新加载模型。
+            return text
         logger.debug(f"子进程识别未成功: {payload.get('error')}")
         return None
 
@@ -256,7 +258,7 @@ class LocalAudioTranscriber:
                     output_path, max_seconds + 300
                 )
             if text is None:
-                # 开发环境或子进程失败：退回进程内识别
+                # 开发环境、或子进程真的失败：退回进程内识别
                 text = self.transcribe_wav(output_path)
             if not text:
                 logger.warning("本地语音识别未检测到可用语音")
