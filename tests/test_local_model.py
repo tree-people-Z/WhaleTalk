@@ -59,3 +59,33 @@ class ModelReleaseTests(unittest.TestCase):
         LocalAudioTranscriber._last_used -= 120
         self.assertTrue(LocalAudioTranscriber.release_if_idle(15))
         self.assertIsNone(LocalAudioTranscriber._model)
+
+
+class SubprocessModeTests(unittest.TestCase):
+    def test_use_subprocess_flag_overrides_platform_default(self):
+        from core.audio_transcriber import LocalAudioTranscriber as T
+        self.assertTrue(T(use_subprocess=True)._subprocess_enabled())
+        self.assertFalse(T(use_subprocess=False)._subprocess_enabled())
+
+    def test_subprocess_result_is_parsed_and_file_removed(self):
+        import json
+        from unittest.mock import patch
+        from core.audio_transcriber import LocalAudioTranscriber as T
+
+        transcriber = T(use_subprocess=True)
+        written = {}
+
+        def fake_run(command, **kwargs):
+            # 找到 --result 参数，写出"子进程"结果
+            path = command[command.index('--result') + 1]
+            written['path'] = path
+            Path(path).write_text(
+                json.dumps({'ok': True, 'text': '子进程转写结果'}), encoding='utf-8'
+            )
+            return type('R', (), {'returncode': 0})()
+
+        with patch('core.audio_transcriber.subprocess.run', side_effect=fake_run), \
+                patch('core.audio_transcriber.sys.executable', 'WhaleTalk.exe'):
+            text = transcriber._transcribe_via_subprocess(Path('audio.wav'), 60)
+        self.assertEqual(text, '子进程转写结果')
+        self.assertFalse(Path(written['path']).exists())

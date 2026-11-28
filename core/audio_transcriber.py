@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import os
 import subprocess
 import sys
 import threading
@@ -34,9 +35,12 @@ class LocalAudioTranscriber:
         model_dir: str = 'data/models/faster-whisper',
         device: str = '',
         compute_type: str = '',
+        use_subprocess: Optional[bool] = None,
     ):
         self.model_name = model_name or 'medium'
         self.model_dir = Path(model_dir)
+        # None = 跟随打包状态（打包版默认走子进程）
+        self.use_subprocess = use_subprocess
         self.device = (device or '').strip().lower() or self._device
         self.compute_type = (compute_type or '').strip() or (
             'float16' if self.device.startswith('cuda') else 'int8'
@@ -149,6 +153,73 @@ class LocalAudioTranscriber:
             logger.info(reason)
         return released
 
+    def transcribe_wav(self, wav_path: Path) -> Optional[str]:
+        """Transcribe a 16 kHz mono WAV file (used by the worker mode)."""
+        model = self._get_model(
+            self.model_name, self.model_dir,
+            getattr(self, 'device', ''), getattr(self, 'compute_type', ''),
+        )
+        try:
+            audio_input = self._read_wav_float32(Path(wav_path))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"读取 WAV 失败，回退为文件路径: {exc}")
+            audio_input = str(wav_path)
+        segments, _info = model.transcribe(
+            audio_input, beam_size=3, vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        text = ' '.join(segment.text.strip() for segment in segments if segment.text.strip())
+        self.__class__._last_used = time.time()
+        return text or None
+
+    def _subprocess_enabled(self) -> bool:
+        """打包版默认用一次性子进程跑识别，避免主程序长期占着模型内存。"""
+        if self.use_subprocess is not None:
+            return bool(self.use_subprocess)
+        return bool(getattr(sys, 'frozen', False))
+
+    def _transcribe_via_subprocess(self, wav_path: Path, timeout: float) -> Optional[str]:
+        """Run the one-shot worker and return its text.
+
+        返回 None 表示“子进程没成功”，调用方会退回进程内识别。
+        """
+        import json as _json
+        import tempfile
+
+        exe = sys.executable
+        if not exe:
+            return None
+        handle, result_name = tempfile.mkstemp(prefix='whaletalk-stt-', suffix='.json')
+        os.close(handle)
+        result_path = Path(result_name)
+        command = [
+            exe, '--transcribe-wav-to',
+            '--wav', str(wav_path),
+            '--result', str(result_path),
+            '--model', str(self.model_name),
+            '--device', str(getattr(self, 'device', '') or 'cpu'),
+        ]
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, timeout=max(60.0, timeout),
+                cwd=str(Path.cwd()), check=False, **hidden_window_kwargs(),
+            )
+            payload = _json.loads(result_path.read_text(encoding='utf-8') or '{}')
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"子进程识别失败，退回进程内: {exc}")
+            return None
+        finally:
+            result_path.unlink(missing_ok=True)
+        if payload.get('ok'):
+            text = str(payload.get('text') or '').strip()
+            logger.info(
+                f"本地语音识别完成（子进程，退出码 {completed.returncode}），"
+                f"文本长度: {len(text)}"
+            )
+            return text or None
+        logger.debug(f"子进程识别未成功: {payload.get('error')}")
+        return None
+
     async def transcribe_url(
         self,
         audio_url: str,
@@ -179,21 +250,14 @@ class LocalAudioTranscriber:
             if result.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
                 detail = result.stderr.decode(errors='replace')[-500:]
                 raise RuntimeError(f"ffmpeg音频解码失败: {detail}")
-            model = self._get_model(
-                self.model_name, self.model_dir,
-                getattr(self, 'device', ''), getattr(self, 'compute_type', ''),
-            )
-            # 直接传入 float32 采样数组，避免依赖 PyAV 的版本相关解码接口。
-            try:
-                audio_input = self._read_wav_float32(output_path)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"读取 WAV 失败，回退为文件路径: {exc}")
-                audio_input = str(output_path)
-            segments, _info = model.transcribe(
-                audio_input, beam_size=3, vad_filter=True, condition_on_previous_text=False
-            )
-            text = ' '.join(segment.text.strip() for segment in segments if segment.text.strip())
-            self.__class__._last_used = time.time()
+            text = None
+            if self._subprocess_enabled():
+                text = self._transcribe_via_subprocess(
+                    output_path, max_seconds + 300
+                )
+            if text is None:
+                # 开发环境或子进程失败：退回进程内识别
+                text = self.transcribe_wav(output_path)
             if not text:
                 logger.warning("本地语音识别未检测到可用语音")
                 return None

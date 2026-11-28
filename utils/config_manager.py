@@ -330,6 +330,7 @@ class ConfigManager:
                 "local_transcription_model": "medium",
                 "local_model_idle_unload_minutes": 2,
                 "local_transcription_device": "cpu",
+                "local_transcription_subprocess": True,
                 "cloud_transcription": {
                     "base_url": "https://api.openai.com/v1",
                     "api_key": "",

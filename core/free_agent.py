@@ -238,6 +238,9 @@ class FreeAgent:
                         device=self.config.get(
                             'analysis.local_transcription_device', 'cpu'
                         ),
+                        use_subprocess=self.config.get(
+                            'analysis.local_transcription_subprocess', True
+                        ),
                     )
                     text = await transcriber.transcribe_url(
                         audio_url,

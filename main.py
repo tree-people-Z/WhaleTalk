@@ -112,6 +112,48 @@ def _transcription_self_check(argv) -> int:
     return 0
 
 
+def _transcribe_wav_cli(argv) -> int:
+    """One-shot transcription in a short-lived process.
+
+    本地识别模型加载后会向系统提交数 GB 的（分页）内存，而进程退出时才会真正归还。
+    主程序因此不改持模型：需要转写时启动这个模式，转写完就退出。
+    窗口化打包没有 stdout，结果写到 --result 指定的文件里。
+    """
+    import json as _json
+
+    def _arg(name: str, default: str = '') -> str:
+        if name in argv:
+            index = argv.index(name)
+            if index + 1 < len(argv):
+                return argv[index + 1]
+        return default
+
+    wav_path = _arg('--wav')
+    result_path = _arg('--result')
+    if not wav_path or not result_path:
+        return 2
+    payload = {'ok': False, 'error': '未开始'}
+    try:
+        from core.audio_transcriber import LocalAudioTranscriber
+        transcriber = LocalAudioTranscriber(
+            model_name=_arg('--model', 'medium') or 'medium',
+            device=_arg('--device', 'cpu') or 'cpu',
+        )
+        payload['text'] = transcriber.transcribe_wav(Path(wav_path)) or ''
+        payload['ok'] = True
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        payload['error'] = str(exc)
+        payload['traceback'] = traceback.format_exc()
+    try:
+        Path(result_path).write_text(
+            _json.dumps(payload, ensure_ascii=False), encoding='utf-8'
+        )
+    except OSError:
+        return 3
+    return 0
+
+
 def _quit_running_instance(data_dir: Path = Path('data'), wait_seconds: float = 30.0) -> int:
     """``--quit``：请正在运行的实例正常退出，并等它真的结束。
 
@@ -151,6 +193,9 @@ def _quit_running_instance(data_dir: Path = Path('data'), wait_seconds: float = 
 
 if '--transcription-self-test' in sys.argv:
     sys.exit(_transcription_self_check(sys.argv))
+
+if '--transcribe-wav-to' in sys.argv:
+    sys.exit(_transcribe_wav_cli(sys.argv))
 
 if '--quit' in sys.argv:
     sys.exit(_quit_running_instance())
