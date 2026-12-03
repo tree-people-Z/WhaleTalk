@@ -564,7 +564,7 @@ class Database:
     ) -> List[Dict[str, Any]]:
         """获取最近发送的评论记录（可包含回复）"""
         query = self.session.query(CommentRecord)\
-            .filter(CommentRecord.success == True)
+            .filter(CommentRecord.success == True)  # noqa: E712
         if not include_replies:
             query = query.filter(CommentRecord.comment_type == 'post')
         records = query.order_by(
@@ -602,9 +602,11 @@ class Database:
 
     def get_replied_comment_ids(self) -> set:
         """读取已回复过的原评论ID，避免重启后重复回复。"""
+        # 发送失败也留记录：同一条父评论不能再自动试第二遍，否则模型会换个
+        # 说法重发，评论区里就会出现两三条意思一样的回复。
         return {
             row[0] for row in self.session.query(CommentRecord.parent_rpid)
-            .filter(CommentRecord.comment_type == 'reply', CommentRecord.success == True,
+            .filter(CommentRecord.comment_type == 'reply',
                     CommentRecord.parent_rpid.isnot(None)).all()
         }
 

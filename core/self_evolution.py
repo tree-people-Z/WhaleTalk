@@ -383,18 +383,29 @@ def render_growth_context(db, config) -> str:
     return '\n'.join(sections)
 
 
-_USAGE_SPLIT = re.compile(r"[\s，。；：、！？,.;:!?（）()「」“”—…]+")
+_USAGE_SPLIT = re.compile(
+    r"[\s，。；：、！？,.;:!?（）()「」“”—…/|]+"
+)
 _USAGE_STOPWORDS = {
     '这个', '那个', '就是', '我们', '他们', '你们', '自己', '什么', '真的',
     '其实', '所以', '因为', '可以', '没有', '一个', '这种', '那种', '时候',
     '东西', '觉得', '应该', '已经', '还是', '如果', '但是', '不是', '这样',
 }
 
+# 不同类型允许的匹配方式不同：
+# - 语言/接话靠“原话片段”命中
+# - 知识/态度/兴趣不会有固定原话，只能要求整句标题或较长片段出现
+_FRAGMENT_KINDS = {'language', 'interaction'}
+_TITLE_ONLY_KINDS = {'knowledge', 'value', 'interest'}
+_TITLE_FRAGMENT_MIN = 6
 
-def _usage_fragments(item: Dict[str, Any]) -> list:
+
+def _usage_fragments(item: Dict[str, Any], *, broad: bool = True) -> list:
     """标题、示例和解释里够长的片段，只要命中就算用过。"""
     title = str(item.get('title') or '').strip()
     fragments = [title] if len(title) >= 2 else []
+    if not broad:
+        return fragments
     for field in ('example', 'content'):
         for piece in _USAGE_SPLIT.split(str(item.get(field) or '')):
             piece = piece.strip()
@@ -403,22 +414,53 @@ def _usage_fragments(item: Dict[str, Any]) -> list:
     return fragments
 
 
+def _usage_match(item: Dict[str, Any], text: str) -> bool:
+    kind = str(item.get('kind') or '')
+    title = str(item.get('title') or '').strip()
+    if kind in _FRAGMENT_KINDS:
+        return any(
+            fragment and fragment in text
+            for fragment in _usage_fragments(item, broad=True)
+        )
+    if kind in _TITLE_ONLY_KINDS:
+        if len(title) >= _TITLE_FRAGMENT_MIN and title in text:
+            return True
+        # 知识/态度条目不会原样出现在回复里，改成看标题里的双字片段
+        # 是否被这次发言覆盖。至少命中两个不同片段才算，避免单字碰撞。
+        compact = re.sub(r'[^\u4e00-\u9fffA-Za-z0-9]', '', title)
+        if len(compact) < 4:
+            return False
+        grams = {
+            compact[index:index + 2]
+            for index in range(len(compact) - 1)
+            if compact[index:index + 2] not in _USAGE_STOPWORDS
+        }
+        if not grams:
+            return False
+        hits = sum(1 for gram in grams if gram in text)
+        if hits < 2:
+            return False
+        # 至少覆盖标题里 35% 的双字片段，才算“这条真的被用上了”
+        return hits / len(grams) >= 0.35
+    return False
+
+
 def record_growth_usage(text: str, db) -> int:
     """发送成功后，记录这次实际用到的成长条目。
 
-    以前只做标题精确匹配，导致 39/41 条永远 use_count=0、14 天后被衰减掉。
-    现在“语言”和“接话经验”都算，标题或示例里的片段命中即可。
+    以前只统计 language/interaction，知识、态度、兴趣永远是 0，14 天后
+    被衰减掉。现在按类型用不同匹配方式：语言/接话看原话片段，
+    知识/态度/兴趣看完整标题或较长片段。
     """
     if db is None or not text:
         return 0
     try:
-        items = db.get_growth_items(kinds=['language', 'interaction'], limit=80)
+        items = db.get_growth_items(
+            kinds=list(_FRAGMENT_KINDS | _TITLE_ONLY_KINDS), limit=200
+        )
     except Exception:  # noqa: BLE001
         return 0
-    used = [
-        item['id'] for item in items
-        if any(fragment and fragment in text for fragment in _usage_fragments(item))
-    ]
+    used = [item['id'] for item in items if _usage_match(item, text)]
     if not used:
         return 0
     try:

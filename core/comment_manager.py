@@ -129,6 +129,7 @@ class CommentManager:
                 'addressed_to_other': bool(mention.get('addressed_to_other')),
                 'parent_content': mention.get('parent_content') or '',
                 'root_content': mention.get('root_content') or '',
+                'thread_history': mention.get('thread_history') or [],
                 'images': mention.get('images') or [],
                 'aid': mention.get('aid'),
                 'bvid': mention.get('bvid') or '',
@@ -237,6 +238,18 @@ class CommentManager:
                 parent_rpid=rpid,
             )
             if not success:
+                self.db.add_comment_record(
+                    bvid=event.get('bvid', ''),
+                    aid=aid,
+                    content=text,
+                    comment_type='reply',
+                    success=False,
+                    error_message='send_failed',
+                    parent_rpid=rpid,
+                    thread_root=root,
+                    target_user=event.get('user') or '',
+                    parent_content=event.get('content') or '',
+                )
                 return False
             self.db.add_comment_record(
                 bvid=event.get('bvid', ''),
@@ -276,6 +289,20 @@ class CommentManager:
             return True
         except Exception as exc:  # noqa: BLE001
             logger.error(f"发送对话回复失败: {exc}")
+            try:
+                self.db.add_memory_event(
+                    'reply',
+                    user_name=event.get('user') or '',
+                    user_mid=event.get('mid'),
+                    aid=event.get('aid'),
+                    bvid=event.get('bvid', ''),
+                    video_title=event.get('video_title') or '',
+                    content=event.get('content') or '',
+                    my_content=text,
+                    outcome='failed',
+                )
+            except Exception:  # noqa: BLE001
+                pass
             return False
 
     async def check_private_messages(self) -> int:
@@ -304,9 +331,15 @@ class CommentManager:
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"读取私信消息失败 {talker_id}: {exc}")
                 continue
+            self_uid_text = '' if self_uid is None else str(self_uid)
+            # 未读判断只应按“对方发来的”消息算；以前直接拿 sender_uid
+            # 和 self_uid 比，一个是 int 一个是 str，自己的消息也会被算进来。
+            def _is_self(message, self_uid_text=self_uid_text):
+                sender = message.get('sender_uid')
+                return sender is not None and str(sender) == self_uid_text
             incoming = [
                 message for message in messages
-                if message.get('sender_uid') != self_uid
+                if not _is_self(message)
                 and (message.get('content') or '').strip()
                 and message.get('content') != '[消息已撤回]'
             ]
@@ -340,6 +373,15 @@ class CommentManager:
                 'user': session.get('name') or '',
                 'mid': talker_id,
                 'content': last.get('content') or '',
+                'recent_messages': [
+                    {
+                        'from_me': _is_self(message),
+                        'content': message.get('content') or '',
+                        'timestamp': int(message.get('timestamp') or 0),
+                    }
+                    for message in messages[-10:]
+                    if (message.get('content') or '').strip()
+                ],
                 'image_description': image_description,
                 'owner_name': self.config.get('bilibili.owner_name', ''),
             }

@@ -33,6 +33,8 @@ from core.free_context import (
     read_diary,
 )
 from core.system_prompts import load_prompt
+from core.link_reader import LINK_READER_TOOL, LinkReader
+from core.web_search import WEB_SEARCH_TOOL, WebSearch
 
 MAX_STEPS = 12
 
@@ -108,7 +110,11 @@ class FreeAgent:
         return f'# 关键词轮换\n上一次使用：{recent_short}。'
 
     def _system_prompt(self, self_info: dict | None = None) -> str:
-        tools = [self.bili_tool.spec(), INSPECT_VIDEO_TOOL, *DIARY_TOOLS]
+        tools = [
+            self.bili_tool.spec(), INSPECT_VIDEO_TOOL, WEB_SEARCH_TOOL,
+            LINK_READER_TOOL,
+            *DIARY_TOOLS,
+        ]
         owner = self.config.get('bilibili.owner_name', '') or '未配置'
         self_info = self_info or {}
         self_uid = self_info.get('uid') or self.self_uid or '未获取'
@@ -168,6 +174,15 @@ class FreeAgent:
                 str(args.get('bvid') or ''),
                 frames=_int_arg(args.get('frames'), 3),
                 comments=_int_arg(args.get('comments'), 10),
+            )
+        if name == 'web_search':
+            return await WebSearch(self.config).search(
+                str(args.get('query') or ''),
+                _int_arg(args.get('limit'), 5),
+            )
+        if name == 'open_link':
+            return await LinkReader(self.config, self.bili).open(
+                str(args.get('url') or args.get('link') or '')
             )
         if name == 'read_diary':
             return read_diary(str(args.get('day') or ''))

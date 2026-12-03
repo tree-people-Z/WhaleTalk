@@ -12,6 +12,8 @@ from loguru import logger
 class CommentEventCollector:
     # 自己视频评论的增量游标；测试里会替换成临时文件
     CURSOR_FILE = Path('data') / 'comment_cursor.json'
+    # 回复上下文里最多带几条楼层消息，避免整串长对话撑爆提示词
+    THREAD_CONTEXT_LIMIT = 10
 
     def __init__(self, bili, db, config, processed_rpids: set):
         self.bili = bili
@@ -98,6 +100,23 @@ class CommentEventCollector:
                     item.get('rpid'): item.get('content') or ''
                     for item in comments
                 }
+                thread_by_root = {}
+                for item in comments:
+                    item_root = item.get('root') or item.get('rpid')
+                    if not item_root:
+                        continue
+                    thread_by_root.setdefault(item_root, []).append({
+                        'is_me': (
+                            (self_uid is not None and item.get('mid') == self_uid)
+                            or (bool(self_name) and item.get('user') == self_name)
+                            or item.get('rpid') in own_rpids
+                        ),
+                        'user': item.get('user') or '',
+                        'content': (
+                            item.get('content') or ''
+                        )[:200],
+                        'ctime': item.get('ctime') or 0,
+                    })
 
                 for comment in comments:
                     root = comment.get('root', 0)
@@ -126,14 +145,20 @@ class CommentEventCollector:
                     if not (direct_to_me or top_level_to_me):
                         continue
                     source = mine_by_rpid.get(parent) or mine_by_rpid.get(root) or {}
+                    thread_root = root or source.get('rpid') or rpid
+                    thread_history = sorted(
+                        thread_by_root.get(thread_root, []),
+                        key=lambda row: row.get('ctime') or 0,
+                    )[-self.THREAD_CONTEXT_LIMIT:]
                     mentions.append({
                         'rpid': rpid,
-                        'root_rpid': root or source.get('rpid') or rpid,
+                        'root_rpid': thread_root,
                         'user': comment.get('user'),
                         'mid': comment.get('mid'),
                         'content': comment.get('content'),
                         'parent_content': content_by_rpid.get(parent, ''),
                         'root_content': content_by_rpid.get(root, ''),
+                        'thread_history': thread_history,
                         'images': comment.get('images') or [],
                         'aid': aid,
                         'bvid': source.get('bvid'),
@@ -351,7 +376,12 @@ class CommentEventCollector:
         try:
             path = Path('data') / 'skipped_mentions.json'
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(sorted(skipped)[-1000:]), encoding='utf-8')
+            # 只留最近 1000 条会让旧“已处理”记录被挤掉，等评论重新出现在
+            # 最近窗口里时又被当成新回复。已回复记录另有数据库兜底，
+            # 这里保留更多，避免重复。
+            path.write_text(
+                json.dumps(sorted(skipped)[-5000:]), encoding='utf-8'
+            )
         except OSError:
             pass
 

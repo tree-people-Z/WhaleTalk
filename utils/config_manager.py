@@ -19,6 +19,7 @@ class ConfigManager:
     _SECRET_KEYS = (
         'ai.api_key',
         'analysis.cloud_transcription.api_key',
+        'web_search.api_key',
     )
 
     def __init__(self, config_path: Optional[Path] = None):
@@ -258,6 +259,19 @@ class ConfigManager:
                 ],
                 "max_results_per_keyword": 5,
                 "order": "totalrank"  # 综合排序
+            },
+            "web_search": {
+                "enabled": True,
+                "provider": "bing",
+                "api_key": "",
+                "api_url": "",
+                "searxng_url": "",
+                "timeout_seconds": 10
+            },
+            "link_reader": {
+                "enabled": True,
+                "allow_bilibili": True,
+                "allow_github": True
             },
             "limits": {
                 "max_comments_per_day": 60,

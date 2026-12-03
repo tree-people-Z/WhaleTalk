@@ -87,6 +87,56 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertTrue(result.get('ok'))
         self.assertEqual(sent['text'], '@Tree-people 模型自己写的回复')
 
+    def test_tool_call_is_not_sent_as_reply(self):
+        sent = []
+        decisions = [
+            '{"action":"tool","tool":"web_search","arguments":{"query":"x"}}',
+            '{"action":"finish","reason":"查到了"}',
+        ]
+
+        class _AI:
+            async def chat(self, *args, **kwargs):
+                return decisions.pop(0)
+
+        async def send(event, text):
+            sent.append(text)
+            return True
+
+        agent = ConversationAgent(None, None, _AI(), Config(), send)
+        agent._execute = __import__('unittest.mock').mock.AsyncMock(
+            return_value={'results': []}
+        )
+        result = __import__('asyncio').run(agent.handle({'root_rpid': 1, 'rpid': 2, 'aid': 3}))
+        self.assertFalse(result)
+        self.assertEqual(sent, [])
+
+    def test_thread_transcript_is_rendered(self):
+        agent = ConversationAgent(None, None, FakeAI(), Config(), None)
+        block = agent._conversation_block({
+            'scope': 'own_thread',
+            'user': 'viewer',
+            'thread_history': [
+                {'is_me': True, 'content': '我先说一句'},
+                {'is_me': False, 'user': 'viewer', 'content': '你上次说的那个'},
+            ],
+        })
+        self.assertIn('我：我先说一句', block)
+        self.assertIn('viewer：你上次说的那个', block)
+        self.assertIn('只需回应最后那条新消息', block)
+
+    def test_dm_transcript_is_rendered(self):
+        agent = ConversationAgent(None, None, FakeAI(), Config(), None)
+        block = agent._conversation_block({
+            'scope': 'dm',
+            'user': 'UID 1',
+            'recent_messages': [
+                {'from_me': False, 'content': '在吗'},
+                {'from_me': True, 'content': '在'},
+            ],
+        })
+        self.assertIn('UID 1：在吗', block)
+        self.assertIn('我：在', block)
+
 
 if __name__ == '__main__':
     unittest.main()

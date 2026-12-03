@@ -226,6 +226,25 @@ class GrowthUsageMatchingTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_knowledge_and_value_are_counted_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(str(Path(directory) / 'growth.db'))
+            try:
+                db.upsert_growth_item(
+                    'knowledge', '验证缺口：单步通过不等于整体完成',
+                    '任务整体失败却报完成，常见原因是只校验了单步动作。',
+                )
+                db.upsert_growth_item(
+                    'value', '报数先把最难看的那格写上',
+                    '交活时别只挑顺眼的报。',
+                )
+                used = record_growth_usage(
+                    '单步通过不等于整体完成，报数也先把难看的那格写上。', db
+                )
+                self.assertEqual(used, 2)
+            finally:
+                db.close()
+
 
 class GrowthContextBudgetTests(unittest.TestCase):
     def test_interaction_kept_and_knowledge_capped(self):

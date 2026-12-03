@@ -1,6 +1,5 @@
 """把 @、评论、私信事件去重并持久化投递状态。"""
 
-import hashlib
 from datetime import datetime
 from typing import Any
 
@@ -47,10 +46,9 @@ def filter_agent_events(db, method: str, params: dict, result: Any) -> Any:
         elif method == 'get_private_messages':
             talker_id = params.get('talker_id') or ''
             timestamp = item.get('timestamp') or 0
-            digest = hashlib.sha1(
-                str(item.get('content') or '').encode('utf-8')
-            ).hexdigest()[:16]
-            key = f'dm:{talker_id}:{timestamp}:{digest}'
+            # 同一会话里同一个时间戳只能是同一条消息；以前把内容也算进
+            # 去重键，对方连发两句“大肥鱼”就会被当成两条新私信。
+            key = f'dm:{talker_id}:{timestamp}'
             event_type = 'dm'
         else:
             key = f'comment:{rpid}'

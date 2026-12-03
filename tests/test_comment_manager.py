@@ -46,6 +46,42 @@ class CommentManagerFilteringTests(unittest.TestCase):
         mentions = asyncio.run(run())
         self.assertEqual([m['rpid'] for m in mentions], [202])
 
+    def test_thread_history_is_passed_to_reply_context(self):
+        async def run():
+            config = Mock()
+            config.get = lambda key, default=None: {
+                'interaction.comment_monitor': True,
+                'interaction.reply_scope': 'owner',
+            }.get(key, default)
+            bili = Mock()
+            bili.get_self_info = AsyncMock(
+                return_value={'uid': 42, 'name': 'me'}
+            )
+            bili.get_comments = AsyncMock(return_value=[
+                {'rpid': 100, 'mid': 42, 'user': 'me', 'content': '我先说一句',
+                 'root': 100, 'parent': 0, 'ctime': 100},
+                {'rpid': 201, 'mid': 7, 'user': 'viewer',
+                 'content': '你上次说的那个', 'root': 100, 'parent': 100,
+                 'ctime': 200},
+            ])
+            db = Mock()
+            db.get_replied_comment_ids = Mock(return_value=set())
+            db.get_own_comment_rpids = Mock(return_value={100})
+            db.get_recent_comments = Mock(return_value=[
+                {'aid': 1, 'bvid': 'BV1', 'rpid': 100, 'thread_root': 100,
+                 'video_title': 'T'}
+            ])
+            manager = CommentManager(bili, Mock(), db, config)
+            return await manager.check_mentions()
+
+        mentions = asyncio.run(run())
+        self.assertEqual(mentions[0]['rpid'], 201)
+        history = mentions[0]['thread_history']
+        self.assertEqual([row['content'] for row in history],
+                         ['我先说一句', '你上次说的那个'])
+        self.assertTrue(history[0]['is_me'])
+        self.assertFalse(history[1]['is_me'])
+
     def test_check_mentions_includes_own_video_comments(self):
         async def run():
             config = Mock()

@@ -32,6 +32,8 @@ hiddenimports += [
     "core.agent_protocol",
     "core.comment_events",
     "core.comment_images",
+    "core.web_search",
+    "core.link_reader",
     "core.bilibili_dm",
     "core.bilibili_comment",
     "core.bilibili_interact",

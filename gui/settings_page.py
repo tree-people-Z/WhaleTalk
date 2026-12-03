@@ -343,6 +343,7 @@ class SettingsPage(QWidget):
         # 第 3 页：刷视频
         self.page_stack.addWidget(self._make_settings_page([
             self._create_video_preferences_section(),
+            self._create_web_search_section(),
         ]))
 
         # 第 4 页：互动与私信
@@ -511,6 +512,72 @@ class SettingsPage(QWidget):
         hint = QLabel(
             "关键词和每轮数量是偏好，不是固定流程；AI 可以自己决定看多少、看什么。"
             "语音转写用于视频没有 B站字幕时。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888; font-size: 12px;")
+        layout.addRow("", hint)
+
+        group.setLayout(layout)
+        return group
+
+    def _create_web_search_section(self) -> QGroupBox:
+        """联网搜索：只读查资料，默认走 DuckDuckGo。"""
+        group = QGroupBox("网络搜索")
+        layout = QFormLayout()
+
+        self.web_search_check = QCheckBox("允许 AI 联网搜索（只读）")
+        layout.addRow("", self.web_search_check)
+
+        self.web_search_provider_combo = QComboBox()
+        self.web_search_provider_combo.addItem("Bing（默认，无需密钥）", "bing")
+        self.web_search_provider_combo.addItem("DuckDuckGo", "duckduckgo")
+        self.web_search_provider_combo.addItem("Tavily API", "tavily")
+        self.web_search_provider_combo.addItem("Serper API（Google）", "serper")
+        self.web_search_provider_combo.addItem("Brave Search API", "brave")
+        self.web_search_provider_combo.addItem("博查 API", "bocha")
+        self.web_search_provider_combo.addItem("自定义 JSON API", "custom")
+        layout.addRow("搜索引擎:", self.web_search_provider_combo)
+
+        self.web_search_api_key_input = QLineEdit()
+        self.web_search_api_key_input.setEchoMode(
+            QLineEdit.EchoMode.Password
+        )
+        self.web_search_api_key_input.setPlaceholderText(
+            "API Key（选网页搜索时留空）"
+        )
+        layout.addRow("搜索 API Key:", self.web_search_api_key_input)
+
+        self.web_search_api_url_input = QLineEdit()
+        self.web_search_api_url_input.setPlaceholderText(
+            "自定义 API 地址（仅“自定义 JSON API”需要）"
+        )
+        layout.addRow("自定义 API 地址:", self.web_search_api_url_input)
+
+        self.searxng_url_input = QLineEdit()
+        self.searxng_url_input.setPlaceholderText(
+            "可选：SearXNG 地址（留空用默认网页搜索）"
+        )
+        layout.addRow("SearXNG 地址:", self.searxng_url_input)
+
+        self.web_search_timeout_spin = QSpinBox()
+        self.web_search_timeout_spin.setRange(3, 60)
+        self.web_search_timeout_spin.setSuffix(" 秒")
+        layout.addRow("单次超时:", self.web_search_timeout_spin)
+
+        self.link_reader_check = QCheckBox("允许 AI 读取 B站 / GitHub 链接")
+        layout.addRow("", self.link_reader_check)
+
+        self.allow_bilibili_link_check = QCheckBox("允许读取 B站视频链接")
+        layout.addRow("", self.allow_bilibili_link_check)
+
+        self.allow_github_link_check = QCheckBox("允许读取 GitHub 公开链接")
+        layout.addRow("", self.allow_github_link_check)
+
+        hint = QLabel(
+            "只读搜索，不会发帖或修改任何东西；结果会作为参考交给模型。"
+            "API Key 会用 Windows DPAPI 加密保存；API 失败时自动回退到网页搜索。"
+            "SearXNG 需要返回 JSON（format=json）。"
+            "链接读取只访问 B站和 GitHub，不会点星、不会发评论。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #888; font-size: 12px;")
@@ -915,6 +982,37 @@ class SettingsPage(QWidget):
         local_index = self.local_model_combo.findData(local_model)
         if local_index >= 0:
             self.local_model_combo.setCurrentIndex(local_index)
+        self.web_search_check.setChecked(
+            self.config.get('web_search.enabled', True)
+        )
+        self.link_reader_check.setChecked(
+            self.config.get('link_reader.enabled', True)
+        )
+        self.allow_bilibili_link_check.setChecked(
+            self.config.get('link_reader.allow_bilibili', True)
+        )
+        self.allow_github_link_check.setChecked(
+            self.config.get('link_reader.allow_github', True)
+        )
+        provider_index = self.web_search_provider_combo.findData(
+            self.config.get('web_search.provider', 'bing')
+        )
+        if provider_index >= 0:
+            self.web_search_provider_combo.setCurrentIndex(provider_index)
+        self.web_search_api_key_input.setText(
+            self.config.get('web_search.api_key', '') or ''
+        )
+        self.web_search_api_url_input.setText(
+            self.config.get('web_search.api_url', '') or ''
+        )
+        self.searxng_url_input.setText(
+            self.config.get('web_search.searxng_url', '') or ''
+        )
+        try:
+            search_timeout = int(self.config.get('web_search.timeout_seconds', 10))
+        except (TypeError, ValueError):
+            search_timeout = 10
+        self.web_search_timeout_spin.setValue(max(3, min(60, search_timeout)))
         self.comment_monitor_check.setChecked(self.config.get('interaction.comment_monitor', False))
         scope = resolve_reply_scope(self.config)
         scope_index = self.reply_scope_combo.findData(scope)
@@ -1085,6 +1183,39 @@ class SettingsPage(QWidget):
         self.config.set(
             'analysis.local_transcription_model',
             self.local_model_combo.currentData() or 'medium',
+        )
+        self.config.set(
+            'web_search.enabled', self.web_search_check.isChecked()
+        )
+        self.config.set(
+            'web_search.provider',
+            self.web_search_provider_combo.currentData() or 'bing',
+        )
+        self.config.set(
+            'web_search.api_key',
+            self.web_search_api_key_input.text().strip(),
+        )
+        self.config.set(
+            'web_search.api_url',
+            self.web_search_api_url_input.text().strip(),
+        )
+        self.config.set(
+            'web_search.searxng_url',
+            self.searxng_url_input.text().strip(),
+        )
+        self.config.set(
+            'web_search.timeout_seconds',
+            self.web_search_timeout_spin.value(),
+        )
+        link_reader_enabled = self.link_reader_check.isChecked()
+        self.config.set('link_reader.enabled', link_reader_enabled)
+        self.config.set(
+            'link_reader.allow_bilibili',
+            link_reader_enabled and self.allow_bilibili_link_check.isChecked(),
+        )
+        self.config.set(
+            'link_reader.allow_github',
+            link_reader_enabled and self.allow_github_link_check.isChecked(),
         )
         self.config.set('interaction.comment_monitor', self.comment_monitor_check.isChecked())
         apply_reply_scope(
