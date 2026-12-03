@@ -49,6 +49,25 @@ def normalize_bvid(value: Any) -> str:
     return match.group(0) if match else ''
 
 
+def safe_int(value: Any, default: int = 0) -> int:
+    """Parse an int without raising on model mistakes like aid='BV1...'.
+
+    Models sometimes put a BV id or a whole URL into ``aid``. Those are not
+    valid ints; returning the default keeps one bad argument from aborting the
+    whole agent run.
+    """
+    text = str(value if value is not None else '').strip()
+    if not text or _BVID.search(text):
+        return default
+    # 只认纯整数（允许正负号）；不从 "av123"、"BV123" 这类字符串里抠数字。
+    if not re.fullmatch(r'[+-]?\d+', text):
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        return default
+
+
 def sanitize_arguments(value: Any) -> Any:
     """Recursively clean parsed argument values and normalize BV ids."""
     if isinstance(value, str):

@@ -14,6 +14,7 @@ from core.agent_events import filter_agent_events
 from core.agent_protocol import (
     normalize_bvid,
     parse_json_decision,
+    safe_int,
     sanitize_arguments,
     strip_tool_markup,
 )
@@ -536,7 +537,7 @@ class FreeAgent:
         elif method == 'post_comment' and result is True:
             kind = '回复' if params.get('root_rpid') or params.get('parent_rpid') else '评论'
             title = self._video_title(
-                str(params.get('bvid') or ''), int(params.get('aid') or 0)
+                str(params.get('bvid') or ''), safe_int(params.get('aid'), 0)
             )
             target = (
                 f'《{self._clip(title, 32)}》' if title
@@ -566,7 +567,7 @@ class FreeAgent:
             for item in getattr(self.bili_tool, 'video_refs', []) or []:
                 if bvid and item.get('bvid') == bvid:
                     return str(item.get('title') or '')
-                if aid and int(item.get('aid') or 0) == int(aid):
+                if aid and safe_int(item.get('aid'), 0) == safe_int(aid, 0):
                     return str(item.get('title') or '')
         except Exception:  # noqa: BLE001
             pass
@@ -656,7 +657,9 @@ class FreeAgent:
                 target += f'《{self._clip(title, 32)}》'
         elif method in {'post_comment', 'get_comments', 'get_comment_thread'}:
             aid = params.get('aid') or (result.get('aid') if isinstance(result, dict) else 0)
-            title = self._video_title(str(params.get('bvid') or ''), int(aid or 0))
+            title = self._video_title(
+                str(params.get('bvid') or ''), safe_int(aid, 0)
+            )
             if title:
                 target += f'《{self._clip(title, 32)}》'
         detail = f'{label}{target}'

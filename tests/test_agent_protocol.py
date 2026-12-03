@@ -108,6 +108,13 @@ class AgentProtocolTests(unittest.TestCase):
         self.assertEqual(normalize_bvid(''), '')
         self.assertEqual(normalize_bvid('BV1test'), '')
 
+    def test_safe_int_accepts_bv_placeholder(self):
+        from core.agent_protocol import safe_int
+        self.assertEqual(safe_int('BV1ab6oBqE9f'), 0)
+        self.assertEqual(safe_int('BV1ab6oBqE9f', -1), -1)
+        self.assertEqual(safe_int('12345'), 12345)
+        self.assertEqual(safe_int(None), 0)
+
     def test_double_pipe_marker_is_parsed(self):
         """The model sometimes emits `<｜｜DSML｜｜>`; it must still parse."""
         doubled = DSML_TEXT.replace('<\uff5cDSML\uff5c', '<\uff5c\uff5cDSML\uff5c\uff5c')

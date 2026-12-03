@@ -7,7 +7,7 @@ from typing import Any
 
 from loguru import logger
 
-from core.agent_protocol import normalize_bvid, sanitize_arguments
+from core.agent_protocol import normalize_bvid, safe_int, sanitize_arguments
 
 _EXCLUDED = {
     'login_with_qr', 'check_qr_status', 'check_login',
@@ -387,9 +387,23 @@ class BiliTool:
     async def _record_comment(
         self, args: dict, bvid: str, success: bool, video_info: dict | None
     ) -> None:
-        aid = int(args.get('aid') or 0)
+        # The model may put a BV id / URL into aid; never let that raise and
+        # kill the whole agent run after the comment was actually sent.
+        aid = safe_int(args.get('aid'), 0)
         title = str((video_info or {}).get('title') or '')
         author = str((video_info or {}).get('owner') or '')
+        if not bvid:
+            bvid = normalize_bvid(args.get('aid')) or normalize_bvid(
+                args.get('bvid')
+            )
+        if bvid and not aid and hasattr(self.bili, 'get_video_info'):
+            try:
+                info = await self.bili.get_video_info(bvid) or {}
+                aid = safe_int(info.get('aid'), 0)
+                title = title or str(info.get('title') or '')
+                author = author or str(info.get('owner') or '')
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f'补全视频 aid 失败 {bvid}: {exc}')
         if not bvid and aid and hasattr(self.bili, 'get_video_info_by_aid'):
             try:
                 info = await self.bili.get_video_info_by_aid(aid) or {}
