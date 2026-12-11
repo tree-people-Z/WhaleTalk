@@ -246,6 +246,44 @@ class GrowthUsageMatchingTests(unittest.TestCase):
                 db.close()
 
 
+class LearningFocusTests(unittest.TestCase):
+    def test_off_topic_knowledge_is_filtered(self):
+        payload = {
+            'items': [
+                {
+                    'kind': 'knowledge',
+                    'title': '提示词里否定词最响',
+                    'content': '写“别用土味塑料渐变”反而会被拉满权重。',
+                },
+                {
+                    'kind': 'knowledge',
+                    'title': '煮饭冒白雾是它在正常喘气',
+                    'content': '淘米水放多了起雾别慌，一冒雾就掀盖容易夹生。',
+                },
+            ]
+        }
+        items = parse_items(json.dumps(payload, ensure_ascii=False))
+        self.assertEqual([item['title'] for item in items],
+                         ['煮饭冒白雾是它在正常喘气'])
+
+    def test_prune_disables_only_off_topic_items(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(str(Path(directory) / 'growth.db'))
+            try:
+                db.upsert_growth_item(
+                    'knowledge', '提示词要短',
+                    '模型上下文里的提示词越长越容易跑偏。')
+                db.upsert_growth_item(
+                    'knowledge', '煮饭冒白雾别急着掀盖',
+                    '锅里起雾是正常的，掀早了米饭容易夹生。')
+                removed = self_evolution.prune_off_topic(db)
+                titles = [item['title'] for item in db.get_growth_items()]
+                self.assertEqual(removed, 1)
+                self.assertEqual(titles, ['煮饭冒白雾别急着掀盖'])
+            finally:
+                db.close()
+
+
 class GrowthContextBudgetTests(unittest.TestCase):
     def test_interaction_kept_and_knowledge_capped(self):
         with tempfile.TemporaryDirectory() as directory:

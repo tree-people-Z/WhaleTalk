@@ -28,7 +28,7 @@ hiddenimports += [
     "core.free_context",
     "core.bili_tool",
     "core.long_term_memory",
-    "core.daily_diary",
+    "core.diary_maintenance",
     "core.agent_protocol",
     "core.comment_events",
     "core.comment_images",

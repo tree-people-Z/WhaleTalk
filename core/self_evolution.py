@@ -26,6 +26,40 @@ GROWTH_FILE = Path('data') / 'growth.md'
 
 VALID_KINDS = ('language', 'interest', 'interaction', 'knowledge', 'value')
 
+# 这些内容属于“工具/评测/工作流”情报，聊天里用不上，学进来只会让说话更像 AI。
+_OFF_TOPIC = (
+    '提示词', 'prompt', '工作流', 'workflow', '评测', '跑分', '榜单', 'benchmark',
+    '部署', '参数', 'token', 'api', 'sdk', '框架', '开源', '仓库', '提交',
+    '验收', '复盘', '交付', '需求', '排期', '上线', 'bug', '测试',
+    '模型', '智能体', 'agent', '上下文', '缓存', '推理', '训练',
+    '工具', '插件', '脚本', '代码', '函数', '接口', '数据', '日志', '配置',
+    '字段', '路由', '订阅', '额度', '计价', '成本', '性能', '效率',
+    '项目', '方案', '流程', '标准', '方法', '技巧', '策略', '机制',
+    '版本', '发布', '更新', '迭代', '调参', '失真', '采样',
+    '原话', '文字', '评论', '直播', '弹幕', '翻译', '配音', '字幕',
+    '剪辑', '视频', '动画', '画面', '镜头', '分镜', '特效', '渲染',
+    '图像', '模型', '算法', '算力', '显卡', '芯片', '服务器', '云端',
+    '文档', '文件', '目录', '索引', '记忆库', '知识库', '检索',
+)
+# 知识类只保留生活常识；命中这些词的多半是代码/产品结论。
+_LIFE_TOPICS = (
+    '吃', '饭', '菜', '冰箱', '锅', '厨房', '睡', '困', '天气', '冷', '热',
+    '猫', '狗', '宠物', '身体', '感冒', '药', '医院', '走路', '车', '地铁',
+    '钱', '买', '卖', '礼貌', '打招呼', '安慰', '道歉', '朋友', '家人',
+    '时间', '迟到', '手机', '衣服', '洗', '收拾', '搬家', '节日',
+    '邻居', '同事', '孩子', '老人', '聊天', '见面', '请客', '礼物',
+    '喝水', '水果', '超市', '排队', '红绿灯', '路口', '钥匙', '雨伞',
+    '做饭', '菜市场', '电饭煲', '微波炉', '筷子', '碗', '杯子', '开水',
+    '散步', '睡觉', '起床', '洗澡', '刷牙', '感冒药', '发烧', '肚子',
+)
+# 态度类只收“怎么待人接物”，同样要落在人情往来上。
+_SOCIAL_TOPICS = (
+    '对方', '朋友', '家人', '主人', '别人', '说话', '夸', '安慰',
+    '道歉', '认错', '拒绝', '答应', '礼貌', '面子', '台阶', '帮忙',
+    '陪', '聊天', '寒暄', '客气', '请客', '礼物', '打招呼', '称呼',
+    '邻居', '同事', '长辈', '孩子', '吵架', '和好', '道歉',
+)
+
 KIND_TITLES = {
     'language': '最近学会的说法',
     'interest': '逐渐感兴趣的方向',
@@ -36,20 +70,20 @@ KIND_TITLES = {
 
 # 每类进入上下文的最大条目数
 CONTEXT_LIMITS = {
-    'language': 6,
-    'interest': 3,
-    'interaction': 5,
-    'knowledge': 2,
-    'value': 3,
+    'language': 8,
+    'interest': 2,
+    'interaction': 7,
+    'knowledge': 1,
+    'value': 2,
 }
 
 # 每类字数预算：先保证“怎么说”和“怎么接话”，知识类只留两条。
 KIND_CHAR_BUDGETS = {
-    'language': 640,
-    'interaction': 620,
-    'value': 320,
-    'interest': 260,
-    'knowledge': 340,
+    'language': 760,
+    'interaction': 760,
+    'value': 240,
+    'interest': 160,
+    'knowledge': 220,
 }
 
 # 语气最相关的类排前面，避免被知识条目挤掉。
@@ -137,6 +171,19 @@ def parse_items(text: str) -> List[Dict[str, str]]:
         joined = f'{title} {content} {example}'
         if _URL_RE.search(joined) or _CONTACT_RE.search(joined):
             continue
+        folded = joined.casefold()
+        if kind == 'knowledge':
+            # 知识只留生活常识；工具/评测/工作流类结论不进成长档案。
+            if any(word in folded for word in _OFF_TOPIC):
+                continue
+            if not any(word in folded for word in _LIFE_TOPICS):
+                continue
+        elif kind == 'interest':
+            if any(word in folded for word in _OFF_TOPIC):
+                continue
+        elif kind == 'value':
+            if any(word in folded for word in _OFF_TOPIC):
+                continue
         key = f'{kind}:{title.casefold()}'
         if key in seen:
             continue
@@ -153,23 +200,25 @@ def parse_items(text: str) -> List[Dict[str, str]]:
 
 
 def _learning_material(db, config) -> Dict[str, str]:
-    observed = db.get_observed_texts(since_days=7, limit=120)
+    observed = db.get_observed_texts(since_days=7, limit=160)
     observed_text = '\n'.join(
-        f'- {item["text"][:160]}' for item in observed[:80]
-    )[:7000]
-    own = db.get_recent_own_comments(limit=30)
-    own_text = '\n'.join(f'- {text[:160]}' for text in own)[:4000]
-    events = db.get_recent_memory_events(limit=30)
+        f'- {item["text"][:180]}' for item in observed[:120]
+    )[:9000]
+    own = db.get_recent_own_comments(limit=40)
+    own_text = '\n'.join(f'- {text[:180]}' for text in own)[:5000]
+    events = db.get_recent_memory_events(limit=40)
     event_text = '\n'.join(
         f'- [{item.get("event_type")}] {item.get("user_name") or "网友"}: '
-        f'{str(item.get("content") or "")[:100]} → '
-        f'{str(item.get("my_content") or "")[:100]}'
+        f'{str(item.get("content") or "")[:120]} → '
+        f'{str(item.get("my_content") or "")[:120]}'
         for item in events
-    )[:4000]
-    sessions = db.get_recent_agent_sessions(limit=8)
+    )[:6000]
+    # 运行总结是“干了什么活”，不是“怎么说话”。只保留很少一点，并让
+    # 提示词明确不要从里面学表达，避免学成工作汇报腔。
+    sessions = db.get_recent_agent_sessions(limit=4)
     session_text = '\n'.join(
-        f'- {str(item.get("summary") or "")[:160]}' for item in sessions
-    )[:2000]
+        f'- {str(item.get("summary") or "")[:120]}' for item in sessions
+    )[:1000]
 
     # 日记取最近三天，每天取结尾（最新内容）
     diary_text = ''
@@ -236,6 +285,61 @@ def housekeeping(db, config=None) -> Dict[str, Any]:
     return {'decayed': decayed, 'pruned': pruned}
 
 
+def prune_off_topic(db) -> int:
+    """停用已经学偏的知识/态度条目，只留生活常识和待人接物。
+
+    这些条目以前会被注入上下文，让回复越来越像在写工作汇报。这里不删，
+    只置为停用，用户以后还能在设置页里看到并恢复。
+    """
+    if db is None:
+        return 0
+    try:
+        items = db.get_growth_items(
+            kinds=['knowledge', 'interest', 'value'], limit=500
+        )
+    except Exception:  # noqa: BLE001
+        return 0
+    stale = []
+    for item in items:
+        joined = (
+            f'{item.get("title") or ""} {item.get("content") or ""} '
+            f'{item.get("example") or ""}'
+        ).casefold()
+        if any(word in joined for word in _OFF_TOPIC):
+            stale.append(item['id'])
+        elif item.get('kind') == 'knowledge' and not any(
+            word in joined for word in _LIFE_TOPICS
+        ):
+            stale.append(item['id'])
+        elif item.get('kind') == 'value' and not any(
+            word in joined for word in _SOCIAL_TOPICS
+        ):
+            stale.append(item['id'])
+    if not stale:
+        return 0
+    try:
+        removed = db.disable_growth_items(stale)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f'停用跑偏条目失败: {exc}')
+        return 0
+    if removed:
+        logger.info(f'🧹 停用跑偏的知识/态度条目 {removed} 条')
+    return removed
+
+
+def _is_life_item(item: Dict[str, Any]) -> bool:
+    """这条内容是否属于生活常识/待人接物，而不是专业情报。"""
+    text = (
+        f'{item.get("title") or ""} {item.get("content") or ""} '
+        f'{item.get("example") or ""}'
+    ).casefold()
+    if any(word in text for word in _OFF_TOPIC):
+        return False
+    if any(word in text for word in _LIFE_TOPICS):
+        return True
+    return any(word in text for word in _SOCIAL_TOPICS)
+
+
 async def learn(
     ai_client, db, config, *, force: bool = False
 ) -> Dict[str, Any]:
@@ -267,11 +371,13 @@ async def learn(
     user = (
         f'# 她的人设（只用于判断什么符合她）\n{material["persona"][:1800]}\n\n'
         f'# 已经知道的条目（不要重复）\n' + '\n'.join(existing[:80]) + '\n\n'
-        f'# 最近在 B 站看到的公开评论\n{material["observed"]}\n\n'
-        f'# 她最近发过的内容\n{material["own"]}\n\n'
-        f'# 最近的互动\n{material["events"]}\n\n'
-        f'# 最近的日记\n{material["diary"]}\n\n'
-        f'# 最近的运行总结\n{material["sessions"]}\n\n'
+        f'# 最近在 B 站看到的公开评论（主要学他们怎么说话，不学内容）\n'
+        f'{material["observed"]}\n\n'
+        f'# 她最近发过的内容（看她自己的口头禅和毛病）\n{material["own"]}\n\n'
+        f'# 最近的互动（对方原话 → 她的回复）\n{material["events"]}\n\n'
+        f'# 最近的日记（只取日常和心情，不取工作内容）\n{material["diary"]}\n\n'
+        f'# 最近的运行总结（仅供参考，不要从里面学表达方式）\n'
+        f'{material["sessions"]}\n\n'
         '请只输出 JSON。'
     )
     response = await ai_client.chat(
@@ -296,6 +402,10 @@ async def learn(
     cleaned = housekeeping(db, config)
     decayed = int(cleaned.get('decayed') or 0)
     pruned = int(cleaned.get('pruned') or 0)
+    try:
+        off_topic = prune_off_topic(db)
+    except Exception:  # noqa: BLE001
+        off_topic = 0
     _render_growth_file(db)
     _write_state({
         'last_learned': datetime.now().isoformat(),
@@ -303,12 +413,14 @@ async def learn(
         'total': len(db.get_growth_items(limit=500)),
     })
     logger.info(
-        f'🧬 在线学习完成：新增 {added} 条，衰减 {decayed} 条，清理 {pruned} 条'
+        f'🧬 在线学习完成：新增 {added} 条，衰减 {decayed} 条，'
+        f'清理 {pruned} 条，停用跑偏 {off_topic} 条'
     )
     return {
         'added': added,
         'decayed': decayed,
         'pruned': pruned,
+        'off_topic': off_topic,
         'items': items,
         'last_learned': datetime.now().isoformat(),
     }
@@ -359,6 +471,11 @@ def render_growth_context(db, config) -> str:
             group = []
         if not group:
             continue
+        if kind in ('knowledge', 'value', 'interest'):
+            # 优先把“生活常识 / 待人接物”放进上下文；工作方法论排后面。
+            life = [item for item in group if _is_life_item(item)]
+            other = [item for item in group if item not in life]
+            group = life + other
         budget = KIND_CHAR_BUDGETS[kind]
         section = [f'## {KIND_TITLES[kind]}']
         used = 0

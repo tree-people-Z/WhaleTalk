@@ -38,6 +38,33 @@ class _FakeConfig:
 
 
 class StyleGuardTests(unittest.IsolatedAsyncioTestCase):
+    def test_ai_summary_tone_is_flagged(self):
+        issues = find_style_issues(
+            '这不是速度问题，而是态度问题。说到底，这才是值得我们在意的。',
+            [], [],
+        )
+        self.assertTrue(any(
+            '对仗' in item or '总结' in item or '拔高' in item
+            for item in issues
+        ))
+
+    def test_plain_speech_has_no_ai_issues(self):
+        self.assertEqual(
+            find_style_issues('这句我认，下次我先把锅里的火关了。', [], []),
+            [],
+        )
+
+    def test_multiple_dashes_are_flagged_as_copywriting(self):
+        issues = find_style_issues(
+            '镜头很稳——手也没抖——就是太短了', [], []
+        )
+        self.assertTrue(any('破折号' in item for item in issues))
+
+    def test_frequent_recent_dashes_are_flagged(self):
+        recent = ['这个不错——真的', '有点意思——下次再看', '别急——我先吃口饭']
+        issues = find_style_issues('我也觉得——这段挺稳', recent, [])
+        self.assertTrue(any('破折号' in item for item in issues))
+
     def test_detects_repeated_opener_and_catchphrase(self):
         recent = ['哼，这个不错', '哼，才不是呢', '哼，好吧']
         issues = find_style_issues('哼，这个视频真棒', recent, [])

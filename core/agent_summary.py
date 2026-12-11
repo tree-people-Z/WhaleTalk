@@ -24,14 +24,44 @@ def parse_model_audit(summary: str) -> dict:
     return audit
 
 
+_COMMENT_CLAIMS = (
+    re.compile(r'评论了'),
+    re.compile(r'(?:并|又|再|还|顺手|补)(?:评论|留言)'),
+    re.compile(r'(?:评论|留言)并'),
+    re.compile(r'(?:发|留|写|补|回)了?(?:一)?(?:条|句)?(?:评论|留言|评)'),
+    re.compile(r'(?:留|发|写|补)评'),
+    re.compile(r'评论.{0,4}(?:留|发|写|接|补|回)'),
+    re.compile(r'(?:留|发|写)了?(?:一)?(?:句|条)?言'),
+    re.compile(r'评论(?:区|里).{0,8}(?:留|说|写|接|补|发|回)'),
+    re.compile(r'(?:留|发)了?(?:一)?(?:句|条)?话'),
+    re.compile(r'正文(?:里|中).{0,10}[@＠]'),
+    re.compile(r'(?:评论|留言|正文)(?:里|中)?[^。；;\n]{0,16}[@＠]'),
+)
+_COMMENT_FAILURES = (
+    '失败', '没发出去', '没发', '未发', '发不出', '被拦', '上限',
+    '不可访问', '没有发', '没留言', '没评论', '未评论', '没回', '未回',
+    '没在', '未在', '没有在', '没带', '未带', '没@', '未@', '没＠', '未＠',
+)
+
+
+def _comment_claimed(summary: str) -> bool:
+    """总结是否声称发出了评论；失败、拦截和只读通知不算。"""
+    body = re.split(r'审计\s*[:：]', summary, maxsplit=1)[0]
+    # 逗号也要切开：同一段里可能“前一条失败、后一条成功”，不能整段跳过。
+    for clause in re.split(r'[。；;\n，,]', body):
+        if any(word in clause for word in _COMMENT_FAILURES):
+            continue
+        if any(pattern.search(clause) for pattern in _COMMENT_CLAIMS):
+            return True
+    return False
+
+
 def summary_mismatch(summary: str, actions: list) -> list:
     """找出模型声称做过、但本轮实际没有成功的动作。"""
     actual = '；'.join(actions)
     claims = [
         ('点赞', ('点赞', '点了赞', '给了.*赞', '赞了'), ('点赞',)),
         ('收藏', ('收藏',), ('收藏',)),
-        ('评论/留言', ('留言', '评论了', '留了评论', '发了评论', '回复了', '回了'),
-         ('发送评论',)),
         ('私信', ('发送私信', '发了私信', '回了私信', '回复.{0,6}私信', '私信.{0,6}(回|发)'),
          ('发送私信',)),
         ('关注', ('关注',), ('关注',)),
@@ -43,6 +73,8 @@ def summary_mismatch(summary: str, actions: list) -> list:
             continue
         if not any(marker in actual for marker in markers):
             missing.append(claim)
+    if _comment_claimed(summary) and '发送评论' not in actual:
+        missing.append('评论/留言')
     return missing
 
 

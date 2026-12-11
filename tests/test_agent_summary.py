@@ -19,6 +19,46 @@ class AgentSummaryTests(unittest.TestCase):
             '点赞', summary_mismatch('给视频点赞并留言', ['搜索视频 鲸鱼娘：成功'])
         )
         self.assertEqual(summary_mismatch('搜索了鲸鱼娘', ['搜索视频：成功']), [])
+        self.assertIn(
+            '评论/留言',
+            summary_mismatch(
+                '看了两支视频，点赞并评论，正文里@了主人。审计：最高分 17/20',
+                ['搜索视频 鲸鱼娘：成功', '点赞视频 123：成功'],
+            ),
+        )
+        self.assertIn(
+            '评论/留言',
+            summary_mismatch('在评论区接了“越勤奋越成燃料”那句', ['点赞视频 123：成功']),
+        )
+        self.assertIn(
+            '评论/留言',
+            summary_mismatch('评论并留在评论区，还留了言', ['点赞视频 123：成功']),
+        )
+        self.assertIn(
+            '评论/留言',
+            summary_mismatch(
+                '第一条评论失败，第二条点赞并评论了',
+                ['点赞视频 123：成功'],
+            ),
+        )
+        self.assertNotIn(
+            '评论/留言',
+            summary_mismatch(
+                '检查了@消息（空）、私信会话和评论额度（正常）',
+                ['检查@消息（0 条）：成功'],
+            ),
+        )
+        self.assertNotIn(
+            '评论/留言',
+            summary_mismatch(
+                '想评论，但接口返回视频不可访问，没发出去',
+                ['获取视频信息 123：失败'],
+            ),
+        )
+        self.assertNotIn(
+            '评论/留言',
+            summary_mismatch('只看了视频，评论里没@主人', ['读取视频素材：成功']),
+        )
 
     def test_compaction_keeps_recent_tool_results_intact(self):
         messages = [

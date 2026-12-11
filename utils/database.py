@@ -832,6 +832,30 @@ class Database:
         self.session.commit()
         return int(removed or 0)
 
+    def disable_growth_items(self, item_ids: List[int]) -> int:
+        """Disable items instead of deleting them, so they can be reviewed."""
+        ids = [int(item) for item in (item_ids or []) if item]
+        if not ids:
+            return 0
+        updated = self.session.query(GrowthItem).filter(
+            GrowthItem.id.in_(ids)
+        ).update(
+            {GrowthItem.enabled: False},
+            synchronize_session=False,
+        )
+        self.session.commit()
+        return int(updated or 0)
+
+    def clear_growth_kinds(self, kinds: List[str]) -> int:
+        """Remove whole kinds of growth items (e.g. stale knowledge)."""
+        if not kinds:
+            return 0
+        removed = self.session.query(GrowthItem).filter(
+            GrowthItem.kind.in_(kinds)
+        ).delete(synchronize_session=False)
+        self.session.commit()
+        return int(removed or 0)
+
     def growth_counts(self) -> Dict[str, int]:
         rows = self.session.query(
             GrowthItem.kind, func.count(GrowthItem.id)
