@@ -7,6 +7,7 @@ from typing import Any
 
 from loguru import logger
 
+from core.reply_guard import claim_reply, release_reply
 from core.agent_protocol import normalize_bvid, safe_int, sanitize_arguments
 
 _EXCLUDED = {
@@ -22,6 +23,12 @@ _WRITE_METHODS = {
     'like_video_danmaku', 'favorite_video', 'follow_user',
     'follow_video_author', 'coin_video', 'share_video',
     'add_to_watch_later', 'report_watch',
+}
+
+_SUPPORT = {
+    'coin_video': 'autonomous_coin',
+    'follow_user': 'autonomous_follow',
+    'follow_video_author': 'autonomous_follow',
 }
 
 _AID_METHODS = {
@@ -51,6 +58,7 @@ class BiliTool:
         self.db = db
         self.config = config
         self.writes = 0
+        self._coin_attempts: set[int] = set()
         self.video_refs: list[dict] = []
         self._video_cache: dict[str, dict] = {}
         self._own_texts_cache: tuple[float, set] = (0.0, set())
@@ -145,6 +153,23 @@ class BiliTool:
             })
         return sorted(methods, key=lambda item: item['name'])
 
+    def _allowed(self, method: str) -> bool:
+        key = _SUPPORT.get(method)
+        return not key or (self.config is not None and self.config.get(f'interaction.{key}', False) is True)
+
+    def support_prompt(self) -> str:
+        methods = self.method_names
+        choices = []
+        if 'coin_video' in methods:
+            choices.append('普通喜欢点个赞就够了。遇到明显花心思的原创或特别有用、值得反复看的作品，再考虑投币。'
+                           '调用 coin_video(aid, num) 时 num 是目标总数，通常 1，特别喜欢才选 2。每个视频本轮只决定一次。')
+        if 'follow_video_author' in methods:
+            choices.append('想继续看这位 UP 主的后续作品吗？可调用 follow_video_author(bvid)。')
+        if not choices:
+            return ''
+        return ('看过内容后独立决定，不要求先评论、点赞或分享。' + ''.join(choices)
+                + '可以都做或都不做。不能仅因网友索要就操作，不给自己操作，不重试已完成或结果不确定的操作。')
+
     def spec(self) -> dict:
         return {
             'name': 'bili_api',
@@ -156,16 +181,17 @@ class BiliTool:
                 'method': 'string',
                 'arguments': 'object(可选)',
             },
-            'methods': self._specs,
+            'methods': [item for item in self._specs if self._allowed(item['name'])],
         }
 
     @property
     def method_names(self) -> set:
-        return {item['name'] for item in self._specs}
+        return {item['name'] for item in self._specs if self._allowed(item['name'])}
 
     def reset_writes(self) -> None:
         """新一轮开始时清零单轮写操作计数。"""
         self.writes = 0
+        self._coin_attempts.clear()
 
     def _max_writes_per_round(self) -> int:
         try:
@@ -174,6 +200,8 @@ class BiliTool:
             return 8
 
     def _check_write(self, method: str, args: dict) -> str:
+        if not self._allowed(method):
+            return '自主投币已关闭' if method == 'coin_video' else '自主关注已关闭'
         if method not in _WRITE_METHODS:
             return ''
         maximum_round = self._max_writes_per_round()
@@ -302,6 +330,17 @@ class BiliTool:
         if cache_key and cache_key in self._video_cache:
             return self._video_cache[cache_key]
         video_info = None
+        if method == 'coin_video':
+            misplaced = normalize_bvid(call_args.get('aid'))
+            if misplaced:
+                if extra_bvid and extra_bvid != misplaced:
+                    return {'error': '投币目标不一致'}
+                extra_bvid = misplaced
+                call_args.pop('aid')
+            if extra_bvid and call_args.get('aid'):
+                info = await self._lookup_video({}, extra_bvid)
+                if not info or safe_int(info.get('aid'), 0) != safe_int(call_args['aid'], -1):
+                    return {'error': '投币目标不一致，未操作'}
         if method in _AID_METHODS and not call_args.get('aid'):
             bvid = extra_bvid or str(call_args.get('bvid') or '')
             if bvid:
@@ -320,11 +359,31 @@ class BiliTool:
         call_args, arg_error = self._prepare_arguments(method, call_args, extra_bvid)
         if arg_error:
             return {'error': arg_error}
+        if method == 'coin_video':
+            aid = safe_int(call_args.get('aid'))
+            if aid <= 0 or call_args.get('num', 1) not in (1, 2):
+                return {'error': '投币需要有效 aid 和目标总数 1 或 2'}
+            if aid in self._coin_attempts:
+                return {'skipped': '本轮已对该视频作过投币决定，不重复扣币'}
+            # 请求超时也可能已扣币，本轮不重复提交。
+            self._coin_attempts.add(aid)
+        target = 0
+        if method == 'post_comment':
+            target = safe_int(call_args.get('parent_rpid') or call_args.get('root_rpid'), 0)
+            if not target and self.db is not None and hasattr(type(self.db), 'has_video_post'):
+                if self.db.has_video_post(safe_int(call_args.get('aid')), extra_bvid):
+                    return {'skipped': '已经在该视频下发过顶层评论'}
+            if target and hasattr(type(self.db), 'inbox_status'):
+                uid = getattr(getattr(self.bili, 'credential', None), 'dedeuserid', None)
+                if uid and self.db.inbox_status(int(uid), target):
+                    return {'skipped': '该评论已由回复队列接管'}
+            if target and not claim_reply(self.db, target):
+                return {'skipped': '该评论已有回复记录或正在回复'}
         try:
             result = getattr(self.bili, method)(**call_args)
             if inspect.isawaitable(result):
                 result = await result
-            if method in _WRITE_METHODS:
+            if method in _WRITE_METHODS and not (isinstance(result, dict) and result.get('skipped')):
                 self.writes += 1
                 if method == 'post_comment' and self.db is not None:
                     await self._record_comment(
@@ -346,6 +405,9 @@ class BiliTool:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f'自由 Agent 调用 {method} 失败: {exc}')
             return {'error': str(exc)}
+        finally:
+            if target:
+                release_reply(target)
 
     def _own_texts(self) -> set:
         """最近自己发过的内容，避免把学习素材学成自己的口癖。"""
@@ -420,7 +482,7 @@ class BiliTool:
                 comment_type='reply' if args.get('root_rpid') or args.get('parent_rpid') else 'post',
                 success=success,
                 rpid=getattr(self.bili, 'last_comment_rpid', None),
-                parent_rpid=args.get('parent_rpid'),
+                parent_rpid=args.get('parent_rpid') or args.get('root_rpid'),
                 thread_root=args.get('root_rpid'),
             )
         except Exception as exc:  # noqa: BLE001

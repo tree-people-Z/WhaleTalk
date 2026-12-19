@@ -287,6 +287,8 @@ class ConfigManager:
             },
             "interaction": {
                 "auto_comment": True,
+                "autonomous_coin": False,
+                "autonomous_follow": False,
                 "auto_like_commented_video": False,
                 "like_replied_comments": True,
                 "favorite_commented_video": True,

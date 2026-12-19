@@ -5,7 +5,7 @@ import asyncio
 from PyQt6.QtCore import QThread, pyqtSignal
 from loguru import logger
 
-from core.long_term_memory import consolidate
+from core.long_term_memory import consolidate, has_pending_memory
 from core.self_evolution import learn
 
 
@@ -34,7 +34,11 @@ class MemoryWorker(QThread):
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f'在线学习失败: {exc}')
             added = int(learned.get('added') or 0)
-            if text and added:
+            if has_pending_memory():
+                message = '长期记忆待补做，15 分钟后重试'
+                if added:
+                    message += f'，成长档案新增 {added} 条'
+            elif text and added:
                 message = f'长期记忆已更新；成长档案新增 {added} 条'
             elif text:
                 message = '长期记忆已更新'

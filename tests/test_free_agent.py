@@ -392,6 +392,38 @@ class FreeAgentTests(unittest.TestCase):
                 db.session.close()
                 db.engine.dispose()
 
+    def test_private_message_records_the_right_partner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(str(Path(directory) / 'events.db'))
+            try:
+                agent = FreeAgent(FakeBili(), FakeAI(), db, Mock())
+                agent.bili_tool.call = AsyncMock(side_effect=[
+                    [{'sender_uid': '42', 'timestamp': 123, 'content': '还醒着吗'}], True,
+                ])
+                for method, params in [
+                    ('get_private_messages', {'talker_id': 42}),
+                    ('send_private_message', {'talker_id': 42, 'text': '还没睡呢'}),
+                ]:
+                    asyncio.run(agent._call_tool('bili_api', {'method': method, 'arguments': params}))
+                event = db.get_recent_memory_events()[0]
+                self.assertEqual((event['content'], event['my_content']), ('还醒着吗', '还没睡呢'))
+                self.assertEqual(db.get_dm_state(42), 123)
+            finally:
+                db.close()
+
+    def test_handling_one_comment_preserves_other_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(str(Path(directory) / 'events.db'))
+            try:
+                keys = ['comment:1', 'comment:10', 'at:1', 'at:2']
+                db.deliver_agent_events([{'key': key, 'type': key.split(':')[0]} for key in keys])
+                db.mark_agent_events_handled(['at', 'comment'], keys=['comment:1', 'at:1'])
+                states = db.get_agent_event_states(keys)
+                self.assertEqual([states[key]['status'] for key in keys],
+                                 ['handled', 'delivered', 'handled', 'delivered'])
+            finally:
+                db.close()
+
     def test_false_summary_is_replaced_by_successful_actions(self):
         self.assertIn(
             '点赞',

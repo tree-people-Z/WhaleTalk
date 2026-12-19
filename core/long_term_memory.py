@@ -30,15 +30,40 @@ DEFAULT_MEMORY = (
     '### 风格\n'
     '- 暂无\n'
 )
+# 记忆里的“风格”只该是节奏和用词习惯，不该收表态套话。发现旧条目就丢。
+_STYLE_TIC = re.compile(
+    r'我认(?:了|一半|输)?(?=[，。！？、；,.!?;…~～\s」）\)]|$)'
+    r'|(?<!承)认了(?!真)|但认[。!！?？]?(?:」|）|\)|$)'
+    r'|我记(?:下|住)?了|记下了|记住了|我服(?:了|输)?'
+)
 
 
 def load_memory(max_chars: int = MAX_MEMORY_CHARS) -> str:
     try:
         if MEMORY_FILE.is_file():
-            return MEMORY_FILE.read_text(encoding='utf-8').strip()[:max_chars]
+            return _drop_style_tics(
+                MEMORY_FILE.read_text(encoding='utf-8')
+            ).strip()[:max_chars]
     except OSError:
         pass
     return ''
+
+
+def _drop_style_tics(text: str) -> str:
+    """Remove old “我认 / 我记下了” style samples from memory injection."""
+    lines = str(text or '').splitlines()
+    if not any(line.strip().startswith('### 风格') for line in lines):
+        return str(text or '')
+    out = []
+    in_style = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('### '):
+            in_style = stripped.startswith('### 风格')
+        if in_style and stripped.startswith('- ') and _STYLE_TIC.search(line):
+            continue
+        out.append(line)
+    return '\n'.join(out)
 
 
 def _state() -> dict:
@@ -52,9 +77,15 @@ def _state() -> dict:
 
 def _write_state(state: dict) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(
+    temp = STATE_FILE.with_suffix('.json.tmp')
+    temp.write_text(
         json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8'
     )
+    temp.replace(STATE_FILE)
+
+
+def has_pending_memory() -> bool:
+    return bool(_state().get('pending_days'))
 
 
 def _diary_date(path: Path) -> Optional[datetime.date]:
@@ -212,15 +243,16 @@ def _memory_prompt(existing: str, diary_text: str, compact: bool = False) -> str
 # 输出要求
 只输出下面三段，不要别的内容：
 ## 事件
-- 2026-11-09：一句话说清发生了什么，加一句她当时的反应
+- 使用新增日记标注的日期，保留旧事件原日期，不猜日期。只写具体事件。
 ## 经验
 - 一句可复用的规律
 ## 风格
-- 她真的会这么说：「原话示例」，再补一句什么时候用
+- 只记录有事实依据的聊天习惯
 
 规则：
 1. 事件一行一条，最多 6 行；只写具体发生的事，不写播放量、帧数、评分、审计。
-2. 风格必须带引号里的原话示例。
+2. 不编造心情、经历或台词，不把单人的偏好变成固定套路。
+   不要收“我认”“认了”“我记下了”“我服了”这类表态套话。
 3. 不编造；没有内容就写“- 暂无”。
 4. 不写身份规则、平台规则、代码建议。
 5. 全文不超过 900 字。"""
@@ -236,17 +268,19 @@ def _memory_prompt(existing: str, diary_text: str, compact: bool = False) -> str
 只输出一个 Markdown 文档，第一行必须是 `# 长期记忆`，然后结构必须是：
 # 长期记忆
 ## 一、以前发生的事件
-- 2026-11-09：一句话说清发生了什么，加一句她当时的反应
+- 使用新增日记标注的日期，保留旧事件原日期，不猜日期。只写具体事件。
 ## 二、学到的东西
 ### 经验
 - 一句可复用的规律（怎么做更容易被接话/更容易踩雷）
 ### 风格
-- 她真的会这么说：「原话示例」，再补一句什么时候用
+- 只记录有事实依据的聊天习惯
 
 规则：
 1. 事件一行一条，一行只写一个事件；不写播放量、点赞数、时长、帧数、评分、工具调用次数、审计行。只保留最近 7 天和 [重要] 事件，最多 12 行。
-2. 风格必须带原话示例（引号里是她说过的话），不要只写“语气温和”这类描述。
+2. 风格只写实际反馈中有效的表达习惯，保留适用场景，不编造反应或要求复用原话。
    经验、风格各最多 12 条，去重，不写空话。
+   不要把“我认”“认了”“我记下了”“我服了”这类收尾表态收进风格；
+   这类词已经用滥，换别的说法。
 3. 不编造；没有内容写“- 暂无”。
 4. 不写身份规则、平台规则、代码建议。
 5. 全文不超过 1800 字。"""
@@ -355,12 +389,15 @@ async def _request_memory(ai_client, existing: str, diary_text: str) -> str:
                     {'role': 'user', 'content': prompt},
                 ],
                 temperature=0.2,
-                max_tokens=3000,
+                max_tokens=min(6000, int(getattr(ai_client, 'max_output_tokens', 6000) or 6000)),
             ) or ''
         except Exception as exc:  # noqa: BLE001
             logger.warning(f'长期记忆整理失败（第 {attempt + 1} 次）: {exc}')
-            continue
+            return ''
         text = text.strip()
+        if not text:
+            # AI 客户端已经做过网络重试，空结果无需再发格式修正请求。
+            return ''
         if text.startswith('```'):
             text = text.strip('`')
             if text.startswith('markdown'):
@@ -415,7 +452,7 @@ async def _request_memory(ai_client, existing: str, diary_text: str) -> str:
     if _valid_memory(text):
         return text
     logger.warning(
-        '长期记忆精简整理仍不符合要求：长度 %s', len(text)
+        '长期记忆精简整理仍不符合要求：长度 {}', len(text)
     )
     return ''
 
@@ -437,7 +474,8 @@ async def consolidate(ai_client, *, force: bool = False) -> str:
     today = datetime.date.today()
     state = _state()
     last = state.get('last_consolidated')
-    if not force and last == today.isoformat():
+    pending = set(state.get('pending_days') or [])
+    if not pending and not force and last == today.isoformat():
         return ''
     since = None
     if last:
@@ -445,7 +483,16 @@ async def consolidate(ai_client, *, force: bool = False) -> str:
             since = datetime.date.fromisoformat(last)
         except ValueError:
             since = None
-    diaries = _new_diaries(since)
+    if pending:
+        # 只重读失败日期和新日记，不能把已经整理成功的日期重新灌进提示。
+        earliest = datetime.date.fromisoformat(min(pending))
+        after = earliest - datetime.timedelta(days=1)
+        diaries = [
+            (day, text) for day, text in _new_diaries(min(since, after) if since else None)
+            if day.isoformat() in pending or not since or day > since
+        ]
+    else:
+        diaries = _new_diaries(since)
     if not diaries and last:
         return ''
 
@@ -453,26 +500,76 @@ async def consolidate(ai_client, *, force: bool = False) -> str:
     changed = False
     ai_available = True
     for day, text in diaries:
+        key = day.isoformat()
+        # 重试时不能让旧的临时摘录变成两份同一天的事件。
+        retry_base = existing
+        if key in pending:
+            temporary = f'- {key}：{_clean_diary_event(text)}'
+            retry_base = '\n'.join(line for line in existing.splitlines() if line != temporary)
         merged = (
-            await _request_memory(ai_client, existing, text[-1400:])
+            await _request_memory(ai_client, retry_base, f'日记日期 {day.isoformat()}\n{text[-1400:]}')
             if ai_available else ''
         )
         if not merged:
             if ai_available:
                 logger.warning(
-                    'AI 不支持当前长度的记忆整理，本次剩余日记改用本地事件记录'
+                    '记忆整理未取得有效结果，先保留本地记录，稍后自动补做'
                 )
                 ai_available = False
+            if key in pending:
+                continue
+            pending.add(key)
             merged = _fallback_memory(existing, day, text)
+        else:
+            pending.discard(key)
         if not merged:
             break
-        existing = merged
+        # 模型即使照着旧格式抄，也不能把表态套话重新写回“风格”。
+        existing = _drop_style_tics(merged)
+        if not _has_style_line(existing):
+            existing = _ensure_style_placeholder(existing)
         changed = True
         _write_memory(existing)
-        _write_state({'last_consolidated': day.isoformat()})
-        logger.info(f'长期记忆已更新到 {day.isoformat()}')
+        state['last_consolidated'] = max(state.get('last_consolidated') or '', key)
+        state['pending_days'] = sorted(pending)
+        _write_state(state)
+        logger.info(f'长期记忆 {key}：{"本地暂存" if key in pending else "整理成功"}')
 
     if changed:
         logger.info(f'长期记忆整理完成：{MEMORY_FILE}')
         return existing.strip()
     return ''
+
+
+def _has_style_line(text: str) -> bool:
+    lines = str(text or '').splitlines()
+    if not any(line.strip().startswith('### 风格') for line in lines):
+        return False
+    in_style = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('### '):
+            in_style = stripped.startswith('### 风格')
+            continue
+        if in_style and stripped.startswith('- '):
+            return True
+    return False
+
+
+def _ensure_style_placeholder(text: str) -> str:
+    """Keep the required “### 风格” section valid after filtering."""
+    lines = str(text or '').splitlines()
+    out = []
+    inserted = False
+    in_style = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('### '):
+            if in_style and not inserted:
+                out.append('- 暂无')
+                inserted = True
+            in_style = stripped.startswith('### 风格')
+        out.append(line)
+    if in_style and not inserted:
+        out.append('- 暂无')
+    return '\n'.join(out)

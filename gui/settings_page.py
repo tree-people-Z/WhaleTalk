@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLineEdit, QPushButton, QSpinBox, QCheckBox,
+    QLineEdit, QPushButton, QSpinBox, QCheckBox, QTabBar,
     QGroupBox, QComboBox, QTextEdit, QLabel,
     QMessageBox, QScrollArea, QStackedWidget, QListWidget, QListWidgetItem
 )
@@ -26,6 +26,20 @@ from utils.config_manager import ConfigManager
 from utils.reply_scope import apply_reply_scope, resolve_reply_scope
 from utils.subprocess_helpers import hidden_window_kwargs
 from utils.updater import APP_VERSION, REPOSITORY_URL
+
+
+
+class OptionSwitch(QCheckBox):
+    """整行可操作，保留 Qt 原生键盘操作及辅助功能。"""
+
+    def __init__(self, label):
+        super().__init__(label)
+        self.setObjectName('optionSwitch')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(38)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
 
 
 class TranscriptionSetupWorker(QThread):
@@ -192,6 +206,8 @@ class SettingsPage(QWidget):
             self.comment_monitor_check,
             self.auto_reply_check,
             self.like_replied_comment_check,
+            self.coin_check,
+            self.follow_check,
             self.reply_private_messages_check,
             self.deepseek_offpeak_check,
             self.evolution_enabled_check,
@@ -199,15 +215,21 @@ class SettingsPage(QWidget):
         ):
             check.stateChanged.connect(self.auto_save)
 
-        self.reply_scope_combo.currentIndexChanged.connect(self.auto_save)
+        self.reply_scope_tabs.currentChanged.connect(self.auto_save)
         self.ai_provider_combo.currentIndexChanged.connect(self.auto_save)
         self.video_keywords_input.textChanged.connect(self.auto_save)
         self.transcription_mode_combo.currentIndexChanged.connect(self.auto_save)
         self.local_model_combo.currentIndexChanged.connect(self.auto_save)
         self.deepseek_offpeak_windows_input.editingFinished.connect(self.auto_save)
 
+        self.web_search_check.stateChanged.connect(self.auto_save)
+        self.web_search_provider_combo.currentIndexChanged.connect(self.auto_save)
+        for field in self.findChildren(QLineEdit):
+            if not isinstance(field.parent(), (QSpinBox, QComboBox)):
+                field.textEdited.connect(self._mark_dirty)
+        self.persona_desc_text.textChanged.connect(self._mark_dirty)
         self.disable_wheel_event(self.ai_provider_combo)
-        self.disable_wheel_event(self.reply_scope_combo)
+        self.disable_wheel_event(self.reply_scope_tabs)
 
     def disable_wheel_event(self, widget):
         """禁用控件的鼠标滚轮事件"""
@@ -234,10 +256,15 @@ class SettingsPage(QWidget):
             "隐藏自动运行与闲时设置" if visible else "显示自动运行与闲时设置"
         )
 
+    def _mark_dirty(self):
+        if not self._loading:
+            self.save_status.setText("有未保存的修改")
+
     def auto_save(self):
         """自动保存设置（防抖：停止输入 400ms 后才写盘）。"""
         if getattr(self, '_loading', False):
             return
+        self.save_status.setText('正在保存…')
         self._autosave_timer.start()
 
     def _flush_auto_save(self):
@@ -258,7 +285,7 @@ class SettingsPage(QWidget):
         self.flush_pending_save()
         super().hideEvent(event)
 
-    def _make_settings_page(self, widgets) -> QScrollArea:
+    def _make_settings_page(self, widgets, columns=False) -> QScrollArea:
         """把一组设置分区包成一个可滚动页面"""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -268,9 +295,16 @@ class SettingsPage(QWidget):
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setSpacing(12)
-        layout.setContentsMargins(14, 14, 14, 14)
-        for widget in widgets:
-            layout.addWidget(widget)
+        layout.setContentsMargins(0, 0, 8, 0)
+        if columns:
+            row = QHBoxLayout()
+            row.setSpacing(16)
+            for widget in widgets:
+                row.addWidget(widget, 1)
+            layout.addLayout(row)
+        else:
+            for widget in widgets:
+                layout.addWidget(widget)
         layout.addStretch()
 
         for box in content.findChildren(QGroupBox):
@@ -288,24 +322,24 @@ class SettingsPage(QWidget):
         return scroll
 
     def _switch_settings_page(self, index: int):
-        """左侧导航切换设置页"""
+        """顶部选项卡切换设置页"""
         if 0 <= index < self.page_stack.count():
             self.page_stack.setCurrentIndex(index)
 
     def init_ui(self):
         """初始化UI"""
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(10)
 
-        body = QHBoxLayout()
+        body = QVBoxLayout()
         body.setSpacing(12)
 
-        # 左侧导航
-        self.nav_list = QListWidget()
+        # 顶部选项卡
+        self.nav_list = QTabBar()
         self.nav_list.setObjectName("settingsNav")
-        self.nav_list.setFixedWidth(166)
-        self.nav_list.setSpacing(2)
+        self.nav_list.setDrawBase(False)
+        self.nav_list.setCursor(Qt.CursorShape.PointingHandCursor)
         self.nav_list.setIconSize(QSize(20, 20))
         for label, icon_name in (
             ("账号与人设", "user"),
@@ -315,12 +349,11 @@ class SettingsPage(QWidget):
             ("成长与语言", "palette"),
             ("关于与更新", "info"),
         ):
-            item = QListWidgetItem(load_icon(icon_name), label)
-            self.nav_list.addItem(item)
-        self.nav_list.currentRowChanged.connect(self._switch_settings_page)
+            self.nav_list.addTab(load_icon(icon_name), label)
+        self.nav_list.currentChanged.connect(self._switch_settings_page)
         body.addWidget(self.nav_list)
 
-        # 右侧分页
+        # 设置内容
         self.page_stack = QStackedWidget()
         body.addWidget(self.page_stack, 1)
 
@@ -349,7 +382,8 @@ class SettingsPage(QWidget):
         # 第 4 页：互动与私信
         self.page_stack.addWidget(self._make_settings_page([
             self._create_advanced_section(),
-        ]))
+            self._create_support_section(),
+        ], columns=True))
 
         # 第 5 页：成长与语言
         self.page_stack.addWidget(self._make_settings_page([
@@ -357,36 +391,35 @@ class SettingsPage(QWidget):
         ]))
 
         # 第 6 页：关于与更新
-        self.auto_run_btn = QPushButton("启动自动运营")
-        self.auto_run_btn.setIcon(load_icon('play'))
-        self.auto_run_btn.setMinimumHeight(40)
         self.page_stack.addWidget(self._make_settings_page([
             self._create_about_section(),
-            self.auto_run_btn,
         ]))
 
         main_layout.addLayout(body, 1)
 
         # 底部按钮（始终可见）
         btn_layout = QHBoxLayout()
+        self.save_status = QLabel('开关自动保存，编辑文本后请点保存')
+        self.save_status.setObjectName('cardSubtitle')
+        btn_layout.addWidget(self.save_status)
         btn_layout.addStretch()
 
         save_btn = QPushButton("保存设置")
-        save_btn.setIcon(load_icon('save'))
+        save_btn.setObjectName('primaryButton')
         save_btn.clicked.connect(self.save_settings)
         save_btn.setMinimumHeight(40)
-        save_btn.setStyleSheet("font-size: 14px; font-weight: 600;")
-        btn_layout.addWidget(save_btn)
+
 
         reset_btn = QPushButton("恢复默认")
         reset_btn.setIcon(load_icon('reset'))
         reset_btn.clicked.connect(self.reset_to_default)
         reset_btn.setMinimumHeight(40)
         btn_layout.addWidget(reset_btn)
+        btn_layout.addWidget(save_btn)
 
         main_layout.addLayout(btn_layout)
 
-        self.nav_list.setCurrentRow(0)
+        self.nav_list.setCurrentIndex(0)
         self.page_stack.setCurrentIndex(0)
 
     def _create_bilibili_section(self) -> QGroupBox:
@@ -525,7 +558,7 @@ class SettingsPage(QWidget):
         group = QGroupBox("网络搜索")
         layout = QFormLayout()
 
-        self.web_search_check = QCheckBox("允许 AI 联网搜索（只读）")
+        self.web_search_check = OptionSwitch("允许 AI 联网搜索（只读）")
         layout.addRow("", self.web_search_check)
 
         self.web_search_provider_combo = QComboBox()
@@ -564,13 +597,13 @@ class SettingsPage(QWidget):
         self.web_search_timeout_spin.setSuffix(" 秒")
         layout.addRow("单次超时:", self.web_search_timeout_spin)
 
-        self.link_reader_check = QCheckBox("允许 AI 读取 B站 / GitHub 链接")
+        self.link_reader_check = OptionSwitch("允许 AI 读取 B站 / GitHub 链接")
         layout.addRow("", self.link_reader_check)
 
-        self.allow_bilibili_link_check = QCheckBox("允许读取 B站视频链接")
+        self.allow_bilibili_link_check = OptionSwitch("允许读取 B站视频链接")
         layout.addRow("", self.allow_bilibili_link_check)
 
-        self.allow_github_link_check = QCheckBox("允许读取 GitHub 公开链接")
+        self.allow_github_link_check = OptionSwitch("允许读取 GitHub 公开链接")
         layout.addRow("", self.allow_github_link_check)
 
         hint = QLabel(
@@ -615,16 +648,16 @@ class SettingsPage(QWidget):
         layout.setSpacing(10)
 
         desc = QLabel(
-            "她会从 B 站公开评论、互动和日记里，自己提炼语言、梗、兴趣、"
+            "她会从 B 站公开评论和网友反馈里，自己提炼语言、梗、兴趣、"
             "互动经验和知识，形成会衰减的成长档案。核心人设文件不会被自动修改。"
         )
         desc.setWordWrap(True)
         desc.setStyleSheet("color: #6b7a90; font-size: 12px;")
         layout.addWidget(desc)
 
-        self.evolution_enabled_check = QCheckBox("启用在线学习")
+        self.evolution_enabled_check = OptionSwitch("启用在线学习")
         layout.addWidget(self.evolution_enabled_check)
-        self.anti_repetition_check = QCheckBox(
+        self.anti_repetition_check = OptionSwitch(
             "发送前检查重复开头和口头禅（必要时自动改写）"
         )
         layout.addWidget(self.anti_repetition_check)
@@ -816,30 +849,49 @@ class SettingsPage(QWidget):
 
     def _create_advanced_section(self) -> QGroupBox:
         """创建回复与私信设置区域。"""
-        group = QGroupBox("回复与私信")
+        group = QGroupBox("评论与私信")
         layout = QVBoxLayout()
         layout.setSpacing(10)
 
         scope_layout = QHBoxLayout()
-        scope_layout.addWidget(QLabel("回复范围:"))
-        self.reply_scope_combo = QComboBox()
-        self.reply_scope_combo.addItem("只回主人", "owner")
-        self.reply_scope_combo.addItem("所有人", "all")
-        scope_layout.addWidget(self.reply_scope_combo)
+        scope_layout.addWidget(QLabel("评论回复范围"))
+        self.reply_scope_tabs = QTabBar()
+        self.reply_scope_tabs.setObjectName('choice')
+        self.reply_scope_tabs.setAccessibleName('评论回复范围')
+        self.reply_scope_tabs.setDrawBase(False)
+        self.reply_scope_tabs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reply_scope_tabs.addTab("只回主人")
+        self.reply_scope_tabs.addTab("所有人")
+        scope_layout.addWidget(self.reply_scope_tabs)
         scope_layout.addStretch()
         layout.addLayout(scope_layout)
 
-        self.comment_monitor_check = QCheckBox("启用评论监听（检测回复和@）")
+        self.comment_monitor_check = OptionSwitch("启用评论监听（检测回复和@）")
         layout.addWidget(self.comment_monitor_check)
-        self.auto_reply_check = QCheckBox("启用自动回复")
+        self.auto_reply_check = OptionSwitch("自动回复评论")
         layout.addWidget(self.auto_reply_check)
-        self.like_replied_comment_check = QCheckBox("回复后顺手给网友评论点赞")
+        self.like_replied_comment_check = OptionSwitch("回复后顺手给网友评论点赞")
         layout.addWidget(self.like_replied_comment_check)
-        self.reply_private_messages_check = QCheckBox("允许回复私信")
+        self.reply_private_messages_check = OptionSwitch("允许回复私信")
         layout.addWidget(self.reply_private_messages_check)
 
+        group.setLayout(layout)
+        return group
+
+    def _create_support_section(self):
+        group = QGroupBox("自主浏览与分享")
+        layout = QVBoxLayout()
+        layout.setSpacing(8)
+        self.coin_check = OptionSwitch('允许自主投币')
+        self.follow_check = OptionSwitch('允许自主关注 UP 主')
+        layout.addWidget(self.coin_check)
+        hint = QLabel('使用账号硬币，无每日上限。同一视频每轮只决定一次，已投的硬币会抵扣。')
+        hint.setWordWrap(True)
+        hint.setObjectName('cardSubtitle')
+        layout.addWidget(hint)
+        layout.addWidget(self.follow_check)
         mention_layout = QHBoxLayout()
-        mention_layout.addWidget(QLabel("主动评论 @主人分数阈值（满分20）:"))
+        mention_layout.addWidget(QLabel("提及主人的分数阈值"))
         self.owner_mention_score_spin = QSpinBox()
         self.owner_mention_score_spin.setRange(0, 20)
         self.owner_mention_score_spin.setSuffix("分")
@@ -847,8 +899,8 @@ class SettingsPage(QWidget):
         mention_layout.addStretch()
         layout.addLayout(mention_layout)
         mention_hint = QLabel(
-            "AI 给每个视频打 0-20 分；模型会在超过阈值时自己在评论里 @ 主人。"
-            "程序不会自动添加或删除 @。"
+            "满分 20 分，超过阈值可在评论里 @ 主人。"
+            "由模型决定是否提及。"
         )
         mention_hint.setWordWrap(True)
         mention_hint.setStyleSheet("color: #888; font-size: 12px;")
@@ -878,7 +930,7 @@ class SettingsPage(QWidget):
         self.reply_check_interval_spin.setSuffix(" 分钟")
         layout.addRow("回复检查间隔:", self.reply_check_interval_spin)
 
-        self.deepseek_offpeak_check = QCheckBox("仅在 DeepSeek API 闲时自动运行")
+        self.deepseek_offpeak_check = OptionSwitch("仅在 DeepSeek API 闲时自动运行")
         layout.addRow("", self.deepseek_offpeak_check)
         self.deepseek_offpeak_windows_input = QLineEdit()
         self.deepseek_offpeak_windows_input.setPlaceholderText(
@@ -1015,10 +1067,12 @@ class SettingsPage(QWidget):
         self.web_search_timeout_spin.setValue(max(3, min(60, search_timeout)))
         self.comment_monitor_check.setChecked(self.config.get('interaction.comment_monitor', False))
         scope = resolve_reply_scope(self.config)
-        scope_index = self.reply_scope_combo.findData(scope)
+        scope_index = 0 if scope == 'owner' else 1
         if scope_index >= 0:
-            self.reply_scope_combo.setCurrentIndex(scope_index)
+            self.reply_scope_tabs.setCurrentIndex(scope_index)
         self.auto_reply_check.setChecked(self.config.get('interaction.auto_reply', True))
+        self.coin_check.setChecked(self.config.get('interaction.autonomous_coin', False))
+        self.follow_check.setChecked(self.config.get('interaction.autonomous_follow', False))
         self.like_replied_comment_check.setChecked(
             self.config.get('interaction.like_replied_comments', True)
         )
@@ -1094,7 +1148,7 @@ class SettingsPage(QWidget):
             self.reply_check_interval_spin: (
                 "多久检查一次新回复、@ 和私信。"
             ),
-            self.reply_scope_combo: (
+            self.reply_scope_tabs: (
                 "只回主人：只回复主人；所有人：网友也可以回复。"
             ),
             self.comment_monitor_check: (
@@ -1126,16 +1180,20 @@ class SettingsPage(QWidget):
     def save_settings(self, silent=False):
         """保存设置（一次性写盘）。"""
         try:
+            self._autosave_timer.stop()
+            previous = dict(self.config.get('schedule', {}))
             with self.config.batch():
                 self._apply_settings_to_config()
-            self.schedule_settings_saved.emit()
+            if previous != self.config.get('schedule', {}):
+                self.schedule_settings_saved.emit()
             self.ai_settings_saved.emit()
             self.analysis_settings_saved.emit()
 
-            if not silent:
-                QMessageBox.information(self, "成功", "设置已保存并立即生效！")
+            from datetime import datetime
+            self.save_status.setText(f'已保存  {datetime.now():%H:%M:%S}')
             logger.info("设置已保存")
         except Exception as e:
+            self.save_status.setText('保存失败，请重试')
             QMessageBox.critical(self, "错误", f"保存设置失败:\n{e}")
             logger.error(f"保存设置失败: {e}")
 
@@ -1149,8 +1207,12 @@ class SettingsPage(QWidget):
         self.config.set('persona.enabled', self.persona_enabled_check.isChecked())
         persona_file = self.config.get('persona.persona_file', 'data/persona.md')
         from pathlib import Path
-        Path(persona_file).parent.mkdir(parents=True, exist_ok=True)
-        Path(persona_file).write_text(self.persona_desc_text.toPlainText(), encoding='utf-8')
+        # 无关设置触发自动保存时，不要把编辑器里旧的人设写回磁盘。
+        document = self.persona_desc_text.document()
+        if document.isModified() or not Path(persona_file).exists():
+            Path(persona_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(persona_file).write_text(self.persona_desc_text.toPlainText(), encoding='utf-8')
+            document.setModified(False)
 
         self.config.set('ai.provider', self.ai_provider_combo.currentText())
         self.config.set('ai.api_key', self.api_key_input.text().strip())
@@ -1169,6 +1231,8 @@ class SettingsPage(QWidget):
 
         self.config.set('limits.max_comments_per_day', self.max_comments_spin.value())
         self.config.set('limits.max_writes_per_round', self.max_writes_spin.value())
+        self.config.set('interaction.autonomous_coin', self.coin_check.isChecked())
+        self.config.set('interaction.autonomous_follow', self.follow_check.isChecked())
         self.config.set('limits.max_videos_per_run', self.max_videos_spin.value())
         keywords = [
             line.strip()
@@ -1219,7 +1283,7 @@ class SettingsPage(QWidget):
         )
         self.config.set('interaction.comment_monitor', self.comment_monitor_check.isChecked())
         apply_reply_scope(
-            self.config, self.reply_scope_combo.currentData() or 'all'
+            self.config, 'owner' if self.reply_scope_tabs.currentIndex() == 0 else 'all'
         )
         self.config.set('interaction.auto_reply', self.auto_reply_check.isChecked())
         self.config.set(
@@ -1347,8 +1411,17 @@ class SettingsPage(QWidget):
         )
 
         if reply == QMessageBox.StandardButton.Yes:
-            self.config.create_default_config()
-            self.load_settings()
+            self._autosave_timer.stop()
+            self._loading = True
+            try:
+                self.config.create_default_config()
+                self.load_settings()
+            finally:
+                self._loading = False
+            self.save_status.setText('已恢复默认设置')
+            self.schedule_settings_saved.emit()
+            self.ai_settings_saved.emit()
+            self.analysis_settings_saved.emit()
             QMessageBox.information(self, "完成", "已恢复默认设置")
     def _create_persona_section(self) -> QGroupBox:
         """创建人设设置区域"""
@@ -1379,7 +1452,7 @@ class SettingsPage(QWidget):
         layout.addWidget(self.persona_desc_text)
 
         # 启用开关
-        self.persona_enabled_check = QCheckBox("启用自定义人设")
+        self.persona_enabled_check = OptionSwitch("启用自定义人设")
         layout.addWidget(self.persona_enabled_check)
 
         group.setLayout(layout)

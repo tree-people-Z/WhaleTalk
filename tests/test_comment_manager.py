@@ -63,6 +63,8 @@ class CommentManagerFilteringTests(unittest.TestCase):
                 {'rpid': 201, 'mid': 7, 'user': 'viewer',
                  'content': '你上次说的那个', 'root': 100, 'parent': 100,
                  'ctime': 200},
+                {'rpid': 202, 'mid': 7, 'user': 'viewer',
+                 'content': '另一条回复', 'root': 100, 'parent': 100, 'ctime': 201},
             ])
             db = Mock()
             db.get_replied_comment_ids = Mock(return_value=set())

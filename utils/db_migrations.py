@@ -10,7 +10,7 @@ from loguru import logger
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _BUSY_TIMEOUT_MS = 30_000
 
@@ -73,10 +73,16 @@ def _migrate_v2(engine: Engine) -> None:
     return None
 
 
+def _migrate_v3(engine: Engine) -> None:
+    _add_column(engine, 'private_chat_state', 'last_seqno', 'INTEGER DEFAULT 0')
+    _add_column(engine, 'private_chat_state', 'last_msg_key', "VARCHAR(100) DEFAULT ''")
+
+
 # (目标版本, 迁移函数)；函数必须可重复执行。
 MIGRATIONS: List[Tuple[int, Callable[[Engine], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
+    (3, _migrate_v3),
 ]
 
 

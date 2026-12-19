@@ -1,6 +1,7 @@
 """私信会话面板：查看与用户的私信对话。"""
 
 import asyncio
+import html
 import datetime
 import time
 from typing import Any, Dict, List
@@ -52,7 +53,7 @@ class SessionLoadWorker(QThread):
         try:
             async def load():
                 self_info = await self.bili_api.get_self_info()
-                sessions = await self.bili_api.get_private_sessions()
+                sessions = await self.bili_api.get_private_sessions(refresh=True)
                 return sessions, self_info or {}
 
             sessions, self_info = asyncio.run(load())
@@ -86,7 +87,7 @@ class MessageLoadWorker(QThread):
 
 
 class MessagesTab(QWidget):
-    """只读的私信会话浏览器。"""
+    """私信收件箱，按会话隔离草稿与异步加载结果。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -97,6 +98,9 @@ class MessagesTab(QWidget):
         self._message_worker = None
         self._send_worker = None
         self._current_session = {}
+        self._drafts = {}
+        self._ready_uid = None
+        self._account_epoch = 0
         self._loaded_at = 0.0
         self._build_ui()
 
@@ -117,13 +121,23 @@ class MessagesTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.session_list = QListWidget()
         self.session_list.setMinimumWidth(220)
-        self.session_list.itemClicked.connect(self._on_session_selected)
+        self.session_list.setObjectName('flatList')
+        self.session_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.session_list.currentItemChanged.connect(self._on_session_selected)
         splitter.addWidget(self.session_list)
 
         self.message_view = QTextEdit()
         self.message_view.setReadOnly(True)
         self.message_view.setPlaceholderText("选择左侧会话查看私信内容")
-        splitter.addWidget(self.message_view)
+        conversation = QWidget()
+        chat = QVBoxLayout(conversation)
+        chat.setContentsMargins(8, 0, 0, 0)
+        self.recipient = QLabel('选择会话')
+        self.recipient.setTextFormat(Qt.TextFormat.PlainText)
+        self.recipient.setObjectName('panelTitle')
+        chat.addWidget(self.recipient)
+        chat.addWidget(self.message_view, 1)
+        splitter.addWidget(conversation)
         splitter.setSizes([300, 620])
         layout.addWidget(splitter, 1)
 
@@ -132,14 +146,34 @@ class MessagesTab(QWidget):
         self.message_input.setPlaceholderText("输入要发送的私信…")
         self.message_input.returnPressed.connect(self.send_message)
         self.send_btn = QPushButton("发送")
+        self.send_btn.setObjectName('primaryButton')
         self.send_btn.clicked.connect(self.send_message)
+        self.message_input.setEnabled(False)
+        self.message_input.textChanged.connect(self._sync_send)
         self.send_btn.setEnabled(False)
         send_row.addWidget(self.message_input, 1)
         send_row.addWidget(self.send_btn)
-        layout.addLayout(send_row)
+        chat.addLayout(send_row)
+
+    def _sync_send(self):
+        self.send_btn.setEnabled(bool(
+            self._ready_uid and self._current_session.get('talker_id') == self._ready_uid
+            and self.message_input.text().strip() and self._send_worker is None
+            and self._session_worker is None
+        ))
 
     def set_bili_api(self, bili_api):
         self.bili_api = bili_api
+        self._account_epoch += 1
+        self._drafts.clear()
+        self._current_session = {}
+        self._ready_uid = None
+        self.session_list.clear()
+        self.recipient.setText('选择会话')
+        self.message_view.clear()
+        self.message_input.clear()
+        self.message_input.setEnabled(False)
+        self._sync_send()
         self._loaded_at = 0.0
         if bili_api is None or not getattr(bili_api, 'credential', None):
             self.status_label.setText("请先登录B站账号后查看私信")
@@ -156,11 +190,16 @@ class MessagesTab(QWidget):
             return
         if self._session_worker is not None and self._session_worker.isRunning():
             return
+        if self._send_worker is not None:
+            return
         self.refresh_btn.setEnabled(False)
         self.status_label.setText("正在加载私信会话…")
         worker = SessionLoadWorker(self.bili_api, self)
         self._session_worker = worker
-        worker.loaded.connect(self._on_sessions_loaded)
+        epoch = self._account_epoch
+        self._sync_send()
+        worker.loaded.connect(lambda rows, info: self._on_sessions_loaded(rows, info)
+                              if epoch == self._account_epoch else None)
         worker.failed.connect(self._on_load_failed)
         worker.finished.connect(lambda: self._finish_worker(worker, 'session'))
         worker.start()
@@ -170,13 +209,17 @@ class MessagesTab(QWidget):
         if kind == 'session' and self._session_worker is worker:
             self._session_worker = None
             self.refresh_btn.setEnabled(True)
+            self._sync_send()
         if kind == 'message' and self._message_worker is worker:
             self._message_worker = None
+            if self._current_session and self._ready_uid is None and worker.target_session is not self._current_session:
+                self._load_current()
 
     def _on_sessions_loaded(self, sessions, self_info):
         self.sessions = sessions or []
         self.self_uid = (self_info or {}).get('uid')
         self._loaded_at = time.time()
+        current_uid = self._current_session.get('talker_id')
         self.session_list.clear()
         for session in self.sessions:
             name = session.get('name') or f"UID {session.get('talker_id')}"
@@ -190,46 +233,69 @@ class MessagesTab(QWidget):
             self.session_list.addItem(item)
         if self.sessions:
             self.status_label.setText(f"共 {len(self.sessions)} 个私信会话")
-            self.session_list.setCurrentRow(0)
-            self._on_session_selected(self.session_list.item(0))
+            selected = next((i for i, row in enumerate(self.sessions)
+                             if row.get('talker_id') == current_uid), 0)
+            self.session_list.setCurrentRow(selected)
         else:
             self.status_label.setText("暂无未读私信会话")
             self.message_view.setPlainText("")
 
     def _on_session_selected(self, item):
-        if item is None:
-            return
-        session = item.data(Qt.ItemDataRole.UserRole) or {}
-        talker_id = session.get('talker_id')
-        if not talker_id:
-            return
-        self._current_session = session
-        self.send_btn.setEnabled(True)
-        if self._message_worker is not None and self._message_worker.isRunning():
-            return
+        old = self._current_session.get('talker_id')
+        if old:
+            self._drafts[old] = self.message_input.text()
+        self._current_session = (item.data(Qt.ItemDataRole.UserRole) or {}) if item else {}
+        uid = self._current_session.get('talker_id')
+        self._ready_uid = None
+        self.message_view.clear()
+        self.message_input.setEnabled(False)
+        self.message_input.setText(self._drafts.get(uid, ''))
+        self._sync_send()
+        name = self._current_session.get('name') or f'UID {uid}'
+        self.recipient.setText(f'与 {name} 的对话' if uid else '选择会话')
+        self.message_input.setPlaceholderText(f'发给 {name}，按 Enter 发送' if uid else '请先选择会话')
+        if uid and self._message_worker is None:
+            self._load_current()
+
+    def _load_current(self):
+        session = self._current_session
+        talker_id = session['talker_id']
         self.status_label.setText(f"正在加载与 {session.get('name')} 的对话…")
         self.message_view.setPlainText("")
         worker = MessageLoadWorker(
             self.bili_api, talker_id, session.get('session_type') or 1, self
         )
+        worker.target_session = session
         self._message_worker = worker
-        worker.loaded.connect(lambda messages: self._render_messages(messages, session))
+        worker.loaded.connect(lambda messages: self._render_messages(messages, session)
+                              if session is self._current_session else None)
         worker.failed.connect(self._on_load_failed)
         worker.finished.connect(lambda: self._finish_worker(worker, 'message'))
         worker.start()
 
     def _render_messages(self, messages, session):
+        if session is not self._current_session:
+            return
+        self._ready_uid = session.get('talker_id')
+        self.message_input.setEnabled(True)
+        self._sync_send()
         lines = []
         for message in messages or []:
-            is_self = self.self_uid is not None and message.get('sender_uid') == self.self_uid
+            is_self = self.self_uid is not None and str(message.get('sender_uid')) == str(self.self_uid)
             sender = '我' if is_self else (session.get('name') or f"UID {session.get('talker_id')}")
             timestamp = message.get('timestamp') or 0
             when = (
                 datetime.datetime.fromtimestamp(timestamp).strftime('%m-%d %H:%M')
                 if timestamp else '--'
             )
-            lines.append(f"[{when}] {sender}：{message.get('content', '')}")
-        self.message_view.setPlainText("\n".join(lines) if lines else "（没有可显示的消息）")
+            align = 'right' if is_self else 'left'
+            color = '#1759c5' if is_self else '#52647c'
+            content = html.escape(str(message.get('content') or '')).replace('\n', '<br>')
+            lines.append(f'<p align="{align}"><span style="color:{color};font-size:12px">'
+                         f'{html.escape(str(sender))}  {when}</span><br>{content}</p>')
+        self.message_view.setHtml(''.join(lines) or '暂无消息')
+        bar = self.message_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
         self.status_label.setText(f"{session.get('name')} · {len(messages or [])} 条消息")
 
     def _on_load_failed(self, message: str):
@@ -240,34 +306,40 @@ class MessagesTab(QWidget):
         text = self.message_input.text().strip()
         session = self._current_session or {}
         talker_id = session.get('talker_id')
+        if not self.send_btn.isEnabled() or talker_id != self._ready_uid:
+            return
         if not text or not talker_id or self.bili_api is None:
             return
         if self._send_worker is not None and self._send_worker.isRunning():
             return
+        self.session_list.setEnabled(False)
+        self.refresh_btn.setEnabled(False)
         self.send_btn.setEnabled(False)
         self.message_input.setEnabled(False)
         self.status_label.setText('正在发送私信…')
         worker = SendMessageWorker(self.bili_api, int(talker_id), text, self)
         self._send_worker = worker
-        worker.sent.connect(lambda ok, error: self._on_message_sent(ok, error, text))
+        worker.sent.connect(lambda ok, error: self._on_message_sent(ok, error, text)
+                            if session is self._current_session else None)
         worker.finished.connect(lambda: self._finish_send(worker))
         worker.start()
 
     def _on_message_sent(self, ok: bool, error: str, text: str):
         self.message_input.setEnabled(True)
-        self.send_btn.setEnabled(True)
         if not ok:
             self.status_label.setText(f'发送失败：{error}')
             return
         self.message_input.clear()
-        self.status_label.setText('私信已发送，正在刷新…')
-        self.message_view.append(f'我：{text}')
+        self.status_label.setText('私信已发送')
+        self.message_view.append(f'<p align="right">我　{html.escape(text)}</p>')
         self._loaded_at = 0.0
-        self.refresh_sessions()
 
     def _finish_send(self, worker):
         if self._send_worker is worker:
             self._send_worker = None
+            self.session_list.setEnabled(True)
+            self.refresh_btn.setEnabled(True)
+            self._sync_send()
 
     def shutdown(self, timeout_ms: int = 2000):
         for worker in (self._session_worker, self._message_worker, self._send_worker):

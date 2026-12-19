@@ -13,10 +13,11 @@ import requests
 from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 from loguru import logger
+from gui.icons import load_icon
 
 
 class ThreadLoadWorker(QThread):
@@ -126,9 +127,13 @@ class CommentsTab(QWidget):
 
         toolbar = QHBoxLayout()
         self.status_label = QLabel("切换到本页或点击“刷新评论”加载")
-        self.refresh_btn = QPushButton("🔄 刷新评论")
-        self.refresh_btn.clicked.connect(self.refresh_threads)
+        self.refresh_btn = QPushButton("刷新评论")
+        self.refresh_btn.setIcon(load_icon('reset'))
+        self.refresh_btn.clicked.connect(lambda: self.refresh_threads(force=True))
         toolbar.addWidget(self.status_label, 1)
+        inbox = QPushButton('回复处理记录')
+        inbox.clicked.connect(self._show_inbox)
+        toolbar.addWidget(inbox)
         toolbar.addWidget(self.refresh_btn)
         layout.addLayout(toolbar)
 
@@ -197,6 +202,36 @@ class CommentsTab(QWidget):
         splitter.setSizes([430, 560])
         layout.addWidget(splitter, 1)
 
+    def _show_inbox(self):
+        uid = getattr(getattr(self.bili_api, 'credential', None), 'dedeuserid', None)
+        rows = self.db.reply_inbox(int(uid)) if uid else []
+        names = {'pending': '已发现，待处理', 'sent': '已回复', 'skipped': '主动跳过',
+                 'failed': '处理失败', 'excluded': '超出回复范围'}
+        dialog = QDialog(self)
+        dialog.setWindowTitle('回复处理记录 · 最近 200 条')
+        dialog.resize(860, 530)
+        layout = QVBoxLayout(dialog)
+        table = QTableWidget(len(rows), 4)
+        table.setHorizontalHeaderLabels(['处理时间', '状态', '网友', '收到的评论'])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.verticalHeader().setDefaultSectionSize(44)
+        table.setWordWrap(False)
+        for index, row in enumerate(rows):
+            values = [row['updated'].strftime('%m-%d %H:%M'), names.get(row['status'], row['status']),
+                      row.get('user'), row.get('content')]
+            for col, value in enumerate(values):
+                cell = QTableWidgetItem(str(value or ''))
+                cell.setToolTip(str(value or ''))
+                table.setItem(index, col, cell)
+        for col in range(3):
+            table.setColumnWidth(col, 145)
+        if not rows:
+            layout.addWidget(QLabel('当前账号暂无回复处理记录'))
+        layout.addWidget(table)
+        dialog.exec()
+
     def set_bili_api(self, bili_api):
         self.bili_api = bili_api
         self._loaded_at = 0.0
@@ -254,7 +289,7 @@ class CommentsTab(QWidget):
         )
         return merged
 
-    def refresh_threads(self):
+    def refresh_threads(self, *, force=False):
         if self._worker is not None and self._worker.isRunning():
             return
         try:
@@ -311,6 +346,8 @@ class CommentsTab(QWidget):
             )
         else:
             self.status_label.setText("还没有发送过评论或回复")
+            self._active_thread = {}
+            self.open_video_btn.setEnabled(False)
             self.transcript.setHtml("")
         self.thread_table.setUpdatesEnabled(True)
         self.thread_table.blockSignals(False)
@@ -319,7 +356,7 @@ class CommentsTab(QWidget):
             current = self._current_thread()
             current_key = self._thread_key(current)
             has_transcript = bool(self.transcript.toPlainText().strip())
-            if not (selected_key == current_key and has_transcript):
+            if force or not (selected_key == current_key and has_transcript):
                 self._load_thread(current)
         self._loaded_at = time.time()
 
@@ -360,7 +397,7 @@ class CommentsTab(QWidget):
             (type_item, when_item, object_item, content_item)
         ):
             self.thread_table.setItem(row, column, item)
-        self.thread_table.setRowHeight(row, 34)
+        self.thread_table.setRowHeight(row, 40)
 
     # --------------------------------------------------------------- selection
     def _current_thread(self) -> Dict[str, Any]:
@@ -395,8 +432,12 @@ class CommentsTab(QWidget):
         self.status_label.setText("正在加载评论对话…")
         worker = ThreadLoadWorker(self.bili_api, thread['aid'], root_rpid, self)
         self._worker = worker
-        worker.loaded.connect(lambda replies: self._render_thread(thread, replies))
-        worker.failed.connect(self._on_failed)
+        worker.target_thread = thread
+        self.refresh_btn.setEnabled(False)
+        worker.loaded.connect(lambda replies: self._render_thread(thread, replies)
+                              if self._active_thread is thread else None)
+        worker.failed.connect(lambda error: self._on_failed(error)
+                              if self._active_thread is thread else None)
         worker.finished.connect(self._finish_worker)
         worker.start()
 
@@ -406,6 +447,9 @@ class CommentsTab(QWidget):
         # 线程栈可能还没完全退出，销毁 QThread 会触发 Qt 原生崩溃。
         if self._worker is worker:
             self._worker = None
+            self.refresh_btn.setEnabled(True)
+            if self._active_thread and self._active_thread is not worker.target_thread:
+                self._load_thread(self._active_thread)
 
     def _open_active_video(self):
         bvid = (self._active_thread or {}).get('bvid') or ''

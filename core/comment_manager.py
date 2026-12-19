@@ -8,12 +8,15 @@ from typing import List, Dict, Any
 from datetime import datetime
 from loguru import logger
 
+from core.chat_rhythm import advance_dm, dm_position, dm_seen
+from core.reply_guard import claim_reply, release_reply
 from core.bilibili_api import BilibiliAPI
 from core.ai_client import AIClient
 from utils.database import Database
 from utils.config_manager import ConfigManager
 from utils.probability import roll_probability
 from core.comment_events import CommentEventCollector
+from core.agent_protocol import safe_int
 
 
 class CommentManager:
@@ -145,12 +148,15 @@ class CommentManager:
                 self._send_agent_video_comment,
             )
             success = await agent.handle(event)
-            self.processed_rpids.add(rpid)
-            self.events._mark_skipped(rpid)
+            if success or agent.skipped:
+                self.processed_rpids.add(rpid)
+                self.events._mark_skipped(rpid)
+            mention['status'] = 'sent' if success else ('skipped' if agent.skipped else 'failed')
             if success:
                 self.db.record_thread_reply(root)
             return success
         except Exception as exc:  # noqa: BLE001
+            mention['status'] = 'failed'
             logger.error(f"对话 Agent 处理失败: {exc}")
             return False
 
@@ -223,6 +229,7 @@ class CommentManager:
 
     async def _send_agent_reply(self, event: Dict[str, Any], text: str) -> bool:
         """Execute a model-selected reply after policy checks."""
+        claimed = 0
         try:
             aid = int(event.get('aid') or 0)
             rpid = event.get('rpid')
@@ -231,6 +238,10 @@ class CommentManager:
                 return False
             if self._daily_send_quota_remaining() <= 0:
                 return False
+            target = int(rpid)
+            if not claim_reply(self.db, target):
+                return False
+            claimed = target
             success = await self.bili.post_comment(
                 aid=aid,
                 text=text,
@@ -304,6 +315,9 @@ class CommentManager:
             except Exception:  # noqa: BLE001
                 pass
             return False
+        finally:
+            if claimed:
+                release_reply(claimed)
 
     async def check_private_messages(self) -> int:
         """Reply to unread B站 private messages."""
@@ -320,16 +334,28 @@ class CommentManager:
             return 0
         sent = 0
         for session in sessions:
+            if not isinstance(session, dict) or session.get("archived_read"):
+                continue
             talker_id = session.get('talker_id')
             if not talker_id:
                 continue
             if str(talker_id).startswith('844424930'):
                 logger.debug(f"跳过B站系统私信会话: {talker_id}")
                 continue
+            last_ts = safe_int(session.get('last_timestamp'), 0)
+            if self_uid and str(session.get('last_sender_uid')) == str(self_uid):
+                continue
+            if last_ts and dm_seen(session, dm_position(self.db, talker_id)):
+                continue
             try:
                 messages = await self.bili.get_private_messages(talker_id)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"读取私信消息失败 {talker_id}: {exc}")
+                continue
+            messages = [item for item in (messages or []) if isinstance(item, dict)]
+            if not messages or str(messages[-1].get('sender_uid')) != str(talker_id):
+                continue
+            if messages[-1].get('content') == '[消息已撤回]':
                 continue
             self_uid_text = '' if self_uid is None else str(self_uid)
             # 未读判断只应按“对方发来的”消息算；以前直接拿 sender_uid
@@ -337,20 +363,12 @@ class CommentManager:
             def _is_self(message, self_uid_text=self_uid_text):
                 sender = message.get('sender_uid')
                 return sender is not None and str(sender) == self_uid_text
-            incoming = [
-                message for message in messages
-                if not _is_self(message)
-                and (message.get('content') or '').strip()
-                and message.get('content') != '[消息已撤回]'
-            ]
-            if not incoming:
-                continue
-            last = incoming[-1]
-            timestamp = int(last.get('timestamp') or 0)
-            if timestamp <= self.db.get_dm_state(talker_id):
+            from core.chat_rhythm import dm_batch
+            last, history = dm_batch(messages, talker_id, dm_position(self.db, talker_id))
+            if not last:
                 continue
             image_description = ''
-            image_url = last.get('image_url') or ''
+            image_url = last.get('image_url')
             if image_url:
                 try:
                     from utils.media_library import collect_image
@@ -372,14 +390,15 @@ class CommentManager:
                 'talker_id': talker_id,
                 'user': session.get('name') or '',
                 'mid': talker_id,
-                'content': last.get('content') or '',
+                'content': last['content'],
+                'has_image': bool(image_url),
                 'recent_messages': [
                     {
                         'from_me': _is_self(message),
                         'content': message.get('content') or '',
                         'timestamp': int(message.get('timestamp') or 0),
                     }
-                    for message in messages[-10:]
+                    for message in history[-10:]
                     if (message.get('content') or '').strip()
                 ],
                 'image_description': image_description,
@@ -395,8 +414,13 @@ class CommentManager:
                 self._send_agent_dm,
                 self._send_agent_video_comment,
             )
-            replied_now = await agent.handle(event)
-            self.db.set_dm_state(talker_id, timestamp)
+            try:
+                replied_now = await agent.handle(event)
+            except Exception as exc:
+                logger.warning(f'本次私信处理失败，保留进度: {exc}')
+                continue
+            if replied_now or agent.skipped:
+                advance_dm(self.db, talker_id, last)
             if replied_now:
                 sent += 1
                 logger.info(f"✅ 私信已回复: {session.get('name') or talker_id}")
@@ -425,21 +449,48 @@ class CommentManager:
         """检查新回复；自动回复开启时逐条交给对话模型处理。"""
         mentions = await self.check_mentions()
         at_messages = await self.check_at_messages()
+        uid = self.events.uid
+        by_id = {}
+        if uid and hasattr(type(self.db), 'reply_inbox'):
+            self.db.save_inbox(uid, mentions + at_messages)
+            for row in self.db.reply_inbox(uid, pending=True):
+                by_id[row['rpid']] = row
+
+        else:
+            uid = 0
+        for item in at_messages + mentions:
+            rid = int(item.get('rpid') or 0)
+            if rid and (not uid or self.db.inbox_status(uid, rid) == 'pending'):
+                by_id[rid] = dict(by_id.get(rid, {}), **item)
+                by_id[rid]['rpid'] = rid
         from utils.reply_scope import REPLY_SCOPE_OWNER, resolve_reply_scope
-        if resolve_reply_scope(self.config) == REPLY_SCOPE_OWNER:
-            owner_name = self.config.get('bilibili.owner_name', '')
-            owner_uid = self.config.get('bilibili.owner_uid', '')
-            mentions = [
-                item for item in mentions
-                if CommentEventCollector._is_owner_event(item, owner_name, owner_uid)
-            ]
-            at_messages = [
-                item for item in at_messages
-                if CommentEventCollector._is_owner_event(item, owner_name, owner_uid)
-            ]
+        owner_only = resolve_reply_scope(self.config) == REPLY_SCOPE_OWNER
+        owner_name = self.config.get('bilibili.owner_name', '')
+        owner_uid = self.config.get('bilibili.owner_uid', '')
+        mentions = []
+        for rid, row in by_id.items():
+            if rid in self.processed_rpids:
+                if uid:
+                    row['status'] = 'sent' if rid in self.db.successful_reply_ids() else 'skipped'
+                    self.db.save_inbox(uid, [row])
+                continue
+            if owner_only and not self.events._is_owner_event(row, owner_name, owner_uid):
+                if uid:
+                    self.db.save_inbox(uid, [dict(row, status='excluded')])
+                continue
+            mentions.append(row)
+        mentions.sort(key=lambda row: int(row.get('ctime') or 0), reverse=True)
         replied = 0
+        historical = 0
+        cutoff = datetime.now().timestamp() - 3600
+        if uid:
+            logger.info(f'合并回复通知、评论和@后待处理 {len(mentions)} 条')
         if self.config.get('interaction.auto_reply', True):
-            for mention in mentions + at_messages:
+            for mention in mentions:
+                if 0 < int(mention.get('ctime') or 0) < cutoff:
+                    if historical >= 4:
+                        continue
+                    historical += 1
                 if self._daily_send_quota_remaining() <= 0:
                     logger.warning("今日发送配额已用完（评论+回复），停止本轮回复")
                     break
@@ -448,7 +499,10 @@ class CommentManager:
                     break
                 if await self.reply_to_mention(mention):
                     replied += 1
-                if mention.get('type') == 'at':
+                    mention['status'] = 'sent'
+                if uid and mention.get('status') in ('sent', 'failed', 'skipped'):
+                    self.db.save_inbox(uid, [mention])
+                if mention.get('type') == 'at' and mention.get('status') in ('sent', 'skipped'):
                     self.events._mark_at_seen(mention.get('rpid'))
                 await asyncio.sleep(2)
         dm_replied = await self.check_private_messages()

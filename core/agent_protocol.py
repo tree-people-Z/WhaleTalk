@@ -112,7 +112,10 @@ def parse_dsml_decision(text: str) -> Optional[Dict[str, Any]]:
             continue
         if name in ('arguments', 'params', 'parameters'):
             try:
-                params = json.loads(value) if value else {}
+                decoded = json.loads(value) if value else {}
+                if not isinstance(decoded, dict):
+                    return None
+                params.update(decoded)
             except (TypeError, ValueError):
                 params = {'value': strip_tool_markup(value)}
         else:

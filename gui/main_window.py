@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QLabel, QTabWidget, QTextEdit,
     QGroupBox, QMessageBox, QStatusBar, QTableWidget,
     QTableWidgetItem, QHeaderView, QProgressDialog, QApplication,
-    QSystemTrayIcon, QMenu, QButtonGroup
+    QSystemTrayIcon, QMenu, QButtonGroup, QLineEdit, QAbstractItemView, QCheckBox
 )
 from PyQt6.QtCore import QTimer, Qt, QThread, pyqtSignal, QSize
 from PyQt6.QtGui import QFont, QIcon, QPixmap, QDesktopServices, QAction
@@ -34,6 +34,34 @@ from gui.memory_worker import MemoryWorker
 from utils.database import Database
 from utils.config_manager import ConfigManager
 from utils.updater import APP_VERSION, launch_update_installer
+
+
+class PlatformStatsWorker(QThread):
+    def __init__(self, api, parent):
+        super().__init__(parent)
+        self.api = api
+        self.credential = api.credential
+
+    def run(self):
+        import asyncio
+        try:
+            asyncio.run(asyncio.wait_for(self._refresh(), timeout=12))
+        except Exception as exc:
+            logger.debug(f'平台统计暂不可用: {exc}')
+
+    async def _refresh(self):
+        import asyncio
+        from bilibili_api.user import User
+
+        await self.api.unread_counts()
+        uid = self.credential.dedeuserid
+        if not uid:
+            return
+        account = User(int(uid), credential=self.credential)
+        relation, stats = await asyncio.gather(account.get_relation_info(), account.get_up_stat())
+        self.api.platform_stats = (
+            self.credential, int(relation['follower']), int(relation['following']), int(stats['likes'])
+        )
 
 
 class MainWindow(QMainWindow):
@@ -95,6 +123,10 @@ class MainWindow(QMainWindow):
         self._memory_check_timer.setInterval(6 * 60 * 60 * 1000)
         self._memory_check_timer.timeout.connect(self._maybe_consolidate_memory)
         self._memory_check_timer.start()
+        self._memory_retry_timer = QTimer(self)
+        self._memory_retry_timer.setInterval(15 * 60 * 1000)
+        self._memory_retry_timer.timeout.connect(self._retry_pending_memory)
+        self._memory_retry_timer.start()
 
         # 运行期间每 6 小时复查一次更新。
         self._update_recheck_timer = QTimer(self)
@@ -115,6 +147,11 @@ class MainWindow(QMainWindow):
         self._reply_retry_timer.timeout.connect(self.scheduled_reply_check)
         self._apply_reply_poll_interval()
         self._reply_poll_timer.start()
+        self._stats_worker = None
+        self._stats_timer = QTimer(self)
+        self._stats_timer.timeout.connect(self._refresh_platform_stats)
+        self._stats_timer.start(10 * 60 * 1000)
+        QTimer.singleShot(1500, self._refresh_platform_stats)
 
         # 定期释放空闲的本地语音模型，降低长时间驻留内存。
         self._resource_timer = QTimer(self)
@@ -184,19 +221,20 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         """初始化UI"""
-        self.setWindowTitle("鲸语 · AI 运营助手")
+        self.setWindowTitle("鲸语 · B站运营助手")
         icon_path = Path(__file__).resolve().parent.parent / 'assets' / 'whale-assistant.ico'
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.setMinimumSize(1040, 760)
+        self.setMinimumSize(1000, 660)
+        self.resize(1200, 800)
 
-        # 主布局：左侧导航 + 右侧内容（成熟产品常见的桌面布局）
+        # 主布局：顶部导航与工作区
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
-        shell = QHBoxLayout(main_widget)
+        shell = QVBoxLayout(main_widget)
         shell.setSpacing(0)
         shell.setContentsMargins(0, 0, 0, 0)
-        shell.addWidget(self._create_sidebar())
+        shell.addWidget(self._create_navigation())
 
         content = QWidget()
         content.setObjectName("contentShell")
@@ -205,7 +243,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(24, 18, 24, 16)
         layout.addWidget(self._create_header())
 
-        # 标签页（隐藏原生 tab bar，由左侧导航驱动）
+        # 标签页（隐藏原生 tab bar，由顶部导航驱动）
         self.tabs = QTabWidget()
         self.tabs.setObjectName("contentTabs")
         self.tabs.setIconSize(QSize(18, 18))
@@ -238,14 +276,16 @@ class MainWindow(QMainWindow):
 
         # 设置标签
         self.settings_page = SettingsPage(self.config, self.db)
-        self.settings_page.auto_run_btn.clicked.connect(self.toggle_auto_run)
         self.settings_page.schedule_settings_saved.connect(self.refresh_scheduler_settings)
         self.settings_page.ai_settings_saved.connect(self.refresh_ai_settings)
         self.tabs.addTab(self.settings_page, load_icon('settings'), "设置")
 
         # 连接仪表盘按钮
-        self.dashboard_tab.run_now_btn.clicked.connect(self.run_analysis_now)
-        self.dashboard_tab.pause_btn.clicked.connect(self.toggle_auto_run)
+        self.dashboard_tab.interaction_btn.clicked.connect(self._open_interaction_settings)
+        self.dashboard_tab.notification_list.itemClicked.connect(
+            lambda _: self.tabs.setCurrentWidget(self.comments_tab)
+        )
+        self.dashboard_tab.logs_btn.clicked.connect(lambda: self.tabs.setCurrentWidget(self.console_tab))
         # 仪表盘和设置页的 @主人分数阈值双向同步
         self.dashboard_tab.mention_score_changed.connect(
             self.settings_page.sync_mention_score
@@ -265,24 +305,31 @@ class MainWindow(QMainWindow):
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
         self.statusBar.showMessage("就绪")
+        for btn in self.findChildren(QPushButton):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-    def _create_sidebar(self) -> QWidget:
-        """左侧导航：品牌、分组页面入口、账号与版本信息。"""
+    def _open_interaction_settings(self):
+        self.tabs.setCurrentWidget(self.settings_page)
+        self.settings_page.nav_list.setCurrentIndex(3)
+
+    def _create_navigation(self) -> QWidget:
+        """顶部导航：品牌、分组页面入口、账号与版本信息。"""
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(216)
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(14, 18, 14, 16)
+        sidebar.setFixedHeight(66)
+        layout = QHBoxLayout(sidebar)
+        layout.setContentsMargins(22, 8, 22, 8)
         layout.setSpacing(6)
 
         brand = QHBoxLayout()
         brand.setSpacing(10)
         logo = QLabel()
+        logo.setObjectName('brandLogo')
         whale_path = Path(__file__).resolve().parent.parent / 'assets' / 'whale-assistant.png'
         if whale_path.exists():
             logo.setPixmap(
                 QPixmap(str(whale_path)).scaled(
-                    32, 32, Qt.AspectRatioMode.KeepAspectRatio,
+                    34, 34, Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
@@ -293,12 +340,12 @@ class MainWindow(QMainWindow):
         brand_text.setSpacing(0)
         title = QLabel("鲸语")
         title.setObjectName("brandTitle")
-        subtitle = QLabel("AI 运营助手")
+        subtitle = QLabel("WhaleTalk")
         subtitle.setObjectName("brandSubtitle")
         brand_text.addWidget(title)
         brand_text.addWidget(subtitle)
         brand.addLayout(brand_text)
-        brand.addStretch()
+        brand.addSpacing(6)
         layout.addLayout(brand)
         layout.addSpacing(14)
 
@@ -306,18 +353,13 @@ class MainWindow(QMainWindow):
         self._nav_group.setExclusive(True)
         self.nav_buttons = []
 
-        def add_section(text: str):
-            label = QLabel(text)
-            label.setObjectName("sideSection")
-            layout.addWidget(label)
-
         def add_nav(index: int, icon: str, text: str):
             button = QPushButton(text)
             button.setObjectName("navButton")
             button.setCheckable(True)
             button.setIcon(load_icon(icon))
             button.setIconSize(QSize(18, 18))
-            button.setMinimumHeight(38)
+            button.setFixedHeight(38)
             button.clicked.connect(
                 lambda _checked=False, page=index: self.tabs.setCurrentIndex(page)
             )
@@ -325,29 +367,25 @@ class MainWindow(QMainWindow):
             self.nav_buttons.append(button)
             layout.addWidget(button)
 
-        add_section("工作台")
-        add_nav(0, 'dashboard', "仪表盘")
-        add_nav(1, 'console', "控制台")
-        add_section("互动")
+        add_nav(0, 'dashboard', "运营概览")
+        add_nav(1, 'console', "运行日志")
         add_nav(2, 'comments', "评论")
         add_nav(3, 'messages', "私信")
-        add_section("记录")
         add_nav(4, 'history', "历史记录")
-        add_section("系统")
         add_nav(5, 'settings', "设置")
 
         layout.addStretch()
 
         self.sidebar_account = QLabel("未登录 B 站")
         self.sidebar_account.setObjectName("sideAccount")
-        self.sidebar_account.setWordWrap(True)
+        self.sidebar_account.setMaximumWidth(155)
         layout.addWidget(self.sidebar_account)
 
-        version_row = QHBoxLayout()
+        version_row = QVBoxLayout()
         version = QLabel(f"v{APP_VERSION}")
         version.setObjectName("sideVersion")
         version_row.addWidget(version)
-        version_row.addStretch()
+        version_row.setSpacing(0)
         self.sidebar_update_hint = QLabel("")
         self.sidebar_update_hint.setObjectName("sideVersion")
         version_row.addWidget(self.sidebar_update_hint)
@@ -374,9 +412,6 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
         # 统计信息只在窗口足够宽时显示，避免窄窗口挤压操作按钮
-        self.stats_label = QLabel("今日: 0 条发送")
-        self.stats_label.setObjectName("headerMeta")
-        self.stats_label.setVisible(False)
 
         self.login_status_label = QLabel("● 未登录")
         self.login_status_label.setObjectName("statusPill")
@@ -391,7 +426,7 @@ class MainWindow(QMainWindow):
 
         self.auto_run_btn = QPushButton("启动自动运营")
         self.auto_run_btn.setObjectName("ghostButton")
-        self.auto_run_btn.setIcon(load_icon('play'))
+        self.auto_run_btn.setToolTip('控制后续定时巡视，当前任务与独立的回复监听不受影响')
         self.auto_run_btn.setMinimumHeight(36)
         self.auto_run_btn.clicked.connect(self.toggle_auto_run)
         layout.addWidget(self.auto_run_btn)
@@ -399,14 +434,15 @@ class MainWindow(QMainWindow):
         self.run_now_btn = QPushButton("立即运行一轮")
         self.run_now_btn.setObjectName("primaryButton")
         self.run_now_btn.setIcon(load_icon('play'))
+        self.run_now_btn.setToolTip('按当前设置立即巡视，可能真实发表评论、投币或关注')
         self.run_now_btn.setMinimumHeight(36)
         self.run_now_btn.clicked.connect(self.run_analysis_now)
         layout.addWidget(self.run_now_btn)
         return header
 
     _PAGE_META = {
-        '仪表盘': ('仪表盘', '账号状态、今日数据与最近动作'),
-        '控制台': ('控制台', '运行日志与手动触发'),
+        '仪表盘': ('运营概览', '今日数据与近 7 天趋势'),
+        '控制台': ('运行日志', '本次启动以来的最新 3000 行'),
         '历史记录': ('历史记录', '已发送的评论与对应视频'),
         '评论': ('评论', '按楼查看对话与回复提醒'),
         '私信': ('私信', '读取并回复 B 站私信'),
@@ -414,9 +450,10 @@ class MainWindow(QMainWindow):
     }
 
     def _set_login_state(self, logged_in: bool, name: str = ''):
-        """同步顶部状态胶囊与侧边栏账号信息。"""
+        """同步顶部状态胶囊与导航栏账号信息。"""
         state = 'ok' if logged_in else 'off'
-        self.login_status_label.setText(f"● 已登录 {name}".strip() if logged_in else "● 未登录")
+        self.login_status_label.setText('● 已登录' if logged_in else '● 未登录')
+        self.login_status_label.setToolTip(name or '尚未登录')
         self.login_status_label.setProperty('state', state)
         self.login_status_label.style().unpolish(self.login_status_label)
         self.login_status_label.style().polish(self.login_status_label)
@@ -426,6 +463,8 @@ class MainWindow(QMainWindow):
             f"B 站 · {name}" if logged_in and name else
             "B 站 · 已登录" if logged_in else "未登录 B 站"
         )
+        if logged_in and hasattr(self, '_stats_timer'):
+            self._refresh_platform_stats()
         if hasattr(self, 'dashboard_tab'):
             self.dashboard_tab.update_dashboard()
 
@@ -439,8 +478,16 @@ class MainWindow(QMainWindow):
         log_group = QGroupBox("运行日志")
         log_layout = QVBoxLayout()
         toolbar = QHBoxLayout()
-        toolbar.addStretch()
-        clear_btn = QPushButton("清空日志")
+        self.log_query = QLineEdit()
+        self.log_query.setPlaceholderText('筛选日志，可输入投币、私信或视频 BV 号')
+        self.log_query.setClearButtonEnabled(True)
+        self.log_query.textChanged.connect(self._filter_logs)
+        toolbar.addWidget(self.log_query, 1)
+        self.only_alerts = QCheckBox('仅警告和错误')
+        self.only_alerts.toggled.connect(self._filter_logs)
+        toolbar.addWidget(self.only_alerts)
+        clear_btn = QPushButton("清空显示")
+        clear_btn.setToolTip('只清空当前窗口，磁盘上的日志会保留')
         clear_btn.setObjectName("ghostButton")
         clear_btn.setMinimumHeight(30)
         clear_btn.clicked.connect(lambda: self.log_text.clear())
@@ -470,13 +517,28 @@ class MainWindow(QMainWindow):
         refresh_btn = QPushButton("刷新")
         refresh_btn.setIcon(load_icon('reset'))
         refresh_btn.clicked.connect(self.load_history)
-        layout.addWidget(refresh_btn)
+        tools = QHBoxLayout()
+        self.history_search = QLineEdit()
+        self.history_search.setPlaceholderText('搜索最近 300 条记录中的视频标题、评论或 BV 号')
+        self.history_search.setClearButtonEnabled(True)
+        self.history_search.textChanged.connect(self._filter_history)
+        self.history_count = QLabel()
+        tools.addWidget(self.history_search, 1)
+        tools.addWidget(self.history_count)
+        tools.addWidget(refresh_btn)
+        layout.addLayout(tools)
 
         # 历史记录表格
         self.history_table = QTableWidget()
         self.history_table.setAlternatingRowColors(True)
+        self.history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.history_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.history_table.verticalHeader().hide()
+        self.history_table.verticalHeader().setDefaultSectionSize(46)
+        self.history_table.setWordWrap(False)
         self.history_table.setShowGrid(False)
         self.history_table.setColumnCount(4)
+        self.history_table.setColumnWidth(0, 124)
         self.history_table.setHorizontalHeaderLabels([
             "时间", "视频标题", "评论", "链接"
         ])
@@ -556,32 +618,31 @@ class MainWindow(QMainWindow):
             logger.error(f"检查登录状态失败: {e}")
 
         # 加载统计信息
-        self.update_stats()
 
         # 检查自动运行状态
         if self.config.get('schedule.auto_run', False):
             self.scheduler.start()
             if self.scheduler.is_running:
-                self.auto_run_btn.setText("停止自动运营")
-                self.auto_run_btn.setIcon(load_icon('pause'))
-                self.settings_page.auto_run_btn.setText("停止自动运营")
-                self.settings_page.auto_run_btn.setIcon(load_icon('pause'))
                 self.log("自动运营已启动")
             else:
-                self.auto_run_btn.setText("启动自动运营")
-                self.auto_run_btn.setIcon(load_icon('play'))
-                self.settings_page.auto_run_btn.setText("启动自动运营")
-                self.settings_page.auto_run_btn.setIcon(load_icon('play'))
                 self.log("自动运行配置未能启动，请检查AI配置与唤醒时段")
 
-    def update_stats(self):
-        """更新统计信息"""
-        stats = self.db.get_statistics()
-        self.stats_label.setText(
-            f"今日 {stats['today_comments']} 条发送 · "
-            f"累计 {stats.get('total_agent_runs', 0)} 轮 Agent · "
-            f"{stats['total_comments_sent']} 条记录"
-        )
+        self._sync_controls()
+
+    def _sync_controls(self, task=''):
+        active = bool(self.scheduler and self.scheduler.is_running)
+        self.auto_run_btn.setText('暂停自动巡视' if active else '启动自动巡视')
+        self.run_now_btn.setEnabled(not task)
+        self.run_now_btn.setText(task or '立即运行一轮')
+        self.login_btn.setEnabled(not task)
+        self.dashboard_tab._refresh_visible()
+
+    def _restore_controls(self):
+        if any(worker and worker.isRunning() for worker in (self.worker, self.reply_worker)):
+            QTimer.singleShot(150, self._restore_controls)
+            return
+        self.refresh_ai_settings()
+        self._sync_controls()
 
     def show_login_dialog(self):
         """显示登录对话框"""
@@ -613,7 +674,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "提示", "正在检查评论回复，请稍候...")
             return
 
-        self.run_now_btn.setEnabled(False)
+        self._sync_controls('正在巡视…')
         self.statusBar.showMessage("自由 Agent 正在运行...")
         self.log("开始自由 Agent 一轮...")
 
@@ -625,8 +686,7 @@ class MainWindow(QMainWindow):
 
     def on_analysis_finished(self, result: dict):
         """自由 Agent 完成"""
-        QTimer.singleShot(0, self.refresh_ai_settings)
-        self.run_now_btn.setEnabled(True)
+        QTimer.singleShot(0, self._restore_controls)
         if result.get('status') == 'cancelled':
             self.statusBar.showMessage("任务已停止")
             self.log("⏹️ Agent 任务已安全停止")
@@ -650,8 +710,9 @@ class MainWindow(QMainWindow):
         elif status == 'posting_limited':
             self.log("⏸️ B站评论发送上限冷却中，本轮已跳过")
 
-        self.update_stats()
-        self.load_history()
+        self.dashboard_tab.invalidate()
+        if self.tabs.currentWidget() is self.history_tab:
+            self.load_history()
 
     def _release_transcription_model(self):
         """一轮任务结束就释放语音模型，不等空闲计时（显存/内存立即回来）。"""
@@ -663,8 +724,7 @@ class MainWindow(QMainWindow):
 
     def on_analysis_error(self, error: str):
         """分析出错"""
-        QTimer.singleShot(0, self.refresh_ai_settings)
-        self.run_now_btn.setEnabled(True)
+        QTimer.singleShot(0, self._restore_controls)
         self.statusBar.showMessage("任务失败")
         self.log(f"❌ 任务失败: {error}")
         QMessageBox.critical(self, "错误", f"任务执行失败:\n{error}")
@@ -692,9 +752,14 @@ class MainWindow(QMainWindow):
             self._reply_retry_timer.stop()
         self.reply_worker = AnalysisWorker(self.agent, operation='replies')
         self.reply_worker.finished.connect(self.on_reply_check_finished)
-        self.reply_worker.error.connect(lambda error: self.log(f"❌ 回复检查失败: {error}"))
+        self.reply_worker.error.connect(self._reply_failed)
+        self._sync_controls('检查回复中…')
         self.reply_worker.start()
         return True
+
+    def _reply_failed(self, error):
+        self.log(f"❌ 回复检查失败: {error}")
+        QTimer.singleShot(0, self._restore_controls)
 
     def refresh_scheduler_settings(self):
         """保存调度设置后，让运行中的调度器立即应用新时段和间隔。"""
@@ -702,12 +767,18 @@ class MainWindow(QMainWindow):
         if not self.scheduler or not self.scheduler.is_running:
             return
         self.scheduler.stop()
+        if not self.config.get('schedule.auto_run', False):
+            self._sync_controls_for_task()
+            return
         self.scheduler.start()
         if self.scheduler.is_running:
             self.log("⚙️ 自动运营设置已更新")
+        self._sync_controls_for_task()
 
     def _ai_signature(self):
-        return tuple(self.config.get(f'ai.{key}', '') for key in ('provider', 'api_key', 'model', 'base_url'))
+        return tuple(self.config.get(f'ai.{key}', '') for key in ('provider', 'api_key', 'model', 'base_url',
+                                                                   'timeout_seconds', 'max_retries', 'max_output_tokens',
+                                                                   'vision_timeout_seconds'))
 
     def _create_ai_client(self, ai_config):
         """按当前配置创建 AI 客户端（统一超时与重试策略）。"""
@@ -731,7 +802,7 @@ class MainWindow(QMainWindow):
                 or (self.reply_worker and self.reply_worker.isRunning())):
             self.log("⚙️ AI设置已保存；当前任务结束后会自动应用")
             return
-        provider, api_key, model, base_url = signature
+        provider, api_key, model, base_url = signature[:4]
         try:
             self.ai_client = self._create_ai_client({
                 'provider': provider,
@@ -753,6 +824,7 @@ class MainWindow(QMainWindow):
             self._active_ai_signature = signature
             self.log("✅ AI设置已应用，客户端已重建")
             self._attach_dashboard()
+            self._sync_controls_for_task()
         except Exception as exc:
             logger.exception(f"应用AI设置失败: {exc}")
             self.log(f"❌ 应用AI设置失败: {exc}")
@@ -785,34 +857,65 @@ class MainWindow(QMainWindow):
         elif reply_running:
             label = '检查回复中'
         elif self.scheduler and self.scheduler.is_running:
-            label = '自动运营中，等待下次巡视'
+            label = '自动巡视中'
         else:
             label = '已暂停'
-        next_run = (
-            '已启动' if self.scheduler and self.scheduler.is_running else '未启动'
-        )
+        next_run = ''
+        if self.scheduler and self.scheduler.is_running:
+            when = self.scheduler.get_next_run_time()
+            if when:
+                from datetime import datetime
+                next_run = f'预计 {when:%H:%M}' if when > datetime.now() else '等待可运行时段'
         return {
             'running': running or reply_running,
+            'unread': getattr(self, '_unread_reply_count', 0),
             'label': label,
             'next_run': next_run,
             'runtime': '',
             'scheduler_running': bool(self.scheduler and self.scheduler.is_running),
         }
 
+    def _refresh_platform_stats(self):
+        if not self.bili_api or not self.bili_api.credential:
+            return
+        if self._stats_worker and self._stats_worker.isRunning():
+            return
+        self._stats_worker = PlatformStatsWorker(self.bili_api, self)
+        self._stats_worker.finished.connect(self.dashboard_tab.invalidate)
+        self._stats_worker.finished.connect(self._stats_worker.deleteLater)
+        self._stats_worker.finished.connect(self._stats_finished)
+        self._stats_worker.start()
+
+    def _stats_finished(self):
+        if self.sender() is self._stats_worker:
+            self._stats_worker = None
+
     def _dashboard_notifications(self) -> list:
         items = []
+        platform = getattr(self.bili_api, 'platform_stats', None)
+        if platform and platform[0] is self.bili_api.credential:
+            items.append(f'B 站账号   粉丝 {platform[1]:,}    关注 {platform[2]:,}    投稿累计获赞 {platform[3]:,}')
+        snapshot = getattr(self.bili_api, '_unread_snapshot', None)
+        if snapshot and snapshot[0] is self.bili_api.credential:
+            counts = snapshot[2]
+            items.append(
+                f"B 站未读   回复 {counts['reply']}    @我 {counts['at']}    私信 {counts['chat']}"
+                f"    获赞 {counts['like']}    投币 {counts['coin']}    收藏 {counts['favorite']}"
+                f"    ·    {snapshot[3]} 更新"
+            )
         unread = int(getattr(self, '_unread_reply_count', 0) or 0)
         if unread > 0:
             items.append(f'● {unread} 条新回复待处理')
         return items
 
     def on_reply_check_finished(self, result: dict):
-        QTimer.singleShot(0, self.refresh_ai_settings)
+        QTimer.singleShot(0, self._restore_controls)
         mentions = result.get('mentions') or []
         if mentions:
             self._publish_new_replies(mentions)
         if result.get('replied', 0):
             self.log(f"💬 已自动回复 {result['replied']} 条新评论")
+        self.dashboard_tab.invalidate()
         self._release_transcription_model()
 
     def toggle_auto_run(self):
@@ -822,10 +925,6 @@ class MainWindow(QMainWindow):
 
         if self.scheduler.is_running:
             self.scheduler.stop()
-            self.auto_run_btn.setText("启动自动运营")
-            self.auto_run_btn.setIcon(load_icon('play'))
-            self.settings_page.auto_run_btn.setText("启动自动运营")
-            self.settings_page.auto_run_btn.setIcon(load_icon('play'))
             self.config.set('schedule.auto_run', False)
             self.log("自动运营已停止")
         else:
@@ -841,16 +940,18 @@ class MainWindow(QMainWindow):
                 self.config.set('schedule.auto_run', False)
                 QMessageBox.warning(self, "无法启动", "没有有效的自动运行时段，请检查设置。")
                 return
-            self.auto_run_btn.setText("停止自动运营")
-            self.auto_run_btn.setIcon(load_icon('pause'))
-            self.settings_page.auto_run_btn.setText("停止自动运营")
-            self.settings_page.auto_run_btn.setIcon(load_icon('pause'))
             self.log("自动运营已启动")
 
             # 显示下次运行时间
             next_run = self.scheduler.get_next_run_time()
             if next_run:
                 self.log(f"下次运行: {next_run.strftime('%Y-%m-%d %H:%M')}")
+
+        self._sync_controls_for_task()
+        self.statusBar.showMessage("自动巡视已启动" if self.scheduler.is_running else "自动巡视已暂停，回复监听仍按设置运行", 6000)
+
+    def _sync_controls_for_task(self):
+        self._sync_controls(self.run_now_btn.text() if not self.run_now_btn.isEnabled() else '')
 
     def scheduled_run(self):
         """计划任务执行"""
@@ -892,6 +993,20 @@ class MainWindow(QMainWindow):
                 link_item.setToolTip(url)
             self.history_table.setItem(i, 3, link_item)
 
+        self._filter_history()
+
+    def _filter_history(self):
+        term = self.history_search.text().strip().casefold()
+        table = self.history_table
+        shown = 0
+        for row in range(table.rowCount()):
+            data = [table.item(row, c).text() for c in range(3)]
+            data.append(table.item(row, 3).data(Qt.ItemDataRole.UserRole) or '')
+            match = term in ' '.join(data).casefold()
+            table.setRowHidden(row, not match)
+            shown += int(match)
+        self.history_count.setText(f'{shown} 条')
+
     def _open_history_video(self, row: int, column: int):
         """打开历史记录对应的视频页面。"""
         if column != 3:
@@ -917,23 +1032,53 @@ class MainWindow(QMainWindow):
             color = '#8a5d00'
         elif '✅' in text or '成功' in text:
             color = '#1e7b3c'
+        doc = self.log_text.document()
+        previous = doc.lastBlock()
+        was_empty = doc.isEmpty()
         self.log_text.append(
             f'<span style="color:{color}; white-space:pre-wrap;">{text}</span>'
         )
 
+        if self.log_query.text() or self.only_alerts.isChecked():
+            # 新日志可能有多行，文档达到上限时还会移除开头的段落。
+            start = previous.next() if previous.isValid() and not was_empty else doc.begin()
+            self._apply_log_filter(start)
+
+    def _filter_logs(self):
+        self._apply_log_filter(self.log_text.document().begin())
+
+    def _apply_log_filter(self, block):
+        doc = self.log_text.document()
+        term = self.log_query.text().casefold().strip()
+        alerts = self.only_alerts.isChecked()
+        if not block.isValid():
+            return
+        offset = block.position()
+        while block.isValid():
+            line = block.text()
+            visible = term in line.casefold() and (
+                not alerts or any(level in line for level in ('| WARNING', '| ERROR', '| CRITICAL'))
+            )
+            block.setVisible(visible)
+            block = block.next()
+        doc.markContentsDirty(offset, doc.characterCount() - offset)
+        self.log_text.viewport().update()
+
     def _on_tab_changed(self, index: int):
-        """切换页面时同步标题、侧边栏，并按需刷新数据。"""
+        """切换页面时同步标题、导航栏，并按需刷新数据。"""
         widget = self.tabs.widget(index)
         if hasattr(self, 'page_title') and widget is not None:
-            name = self.tabs.tabText(index)
+            name = '评论' if widget is self.comments_tab else self.tabs.tabText(index)
             title, subtitle = self._PAGE_META.get(name, (name, ''))
             self.page_title.setText(title)
             self.page_subtitle.setText(subtitle)
         if hasattr(self, 'nav_buttons') and 0 <= index < len(self.nav_buttons):
             self.nav_buttons[index].setChecked(True)
-        if widget is self.comments_tab:
+        if widget is self.dashboard_tab:
+            self.dashboard_tab.invalidate()
+        elif widget is self.comments_tab:
             self._clear_reply_badge()
-            self.comments_tab.refresh_if_stale(0)
+            self.comments_tab.refresh_if_stale()
         elif widget is self.messages_tab:
             self.messages_tab.refresh_if_stale()
         elif widget is self.history_tab:
@@ -978,12 +1123,14 @@ class MainWindow(QMainWindow):
             index = self.tabs.indexOf(self.comments_tab)
             if index >= 0:
                 self.tabs.setTabText(index, f"评论 ({self._unread_reply_count})")
+                self.nav_buttons[index].setText(f"评论    {self._unread_reply_count}")
 
     def _clear_reply_badge(self):
         self._unread_reply_count = 0
         index = self.tabs.indexOf(self.comments_tab)
         if index >= 0:
             self.tabs.setTabText(index, "评论")
+            self.nav_buttons[index].setText("评论")
 
     def check_updates_manually(self):
         """手动检查更新（来自设置页按钮）。"""
@@ -1083,6 +1230,11 @@ class MainWindow(QMainWindow):
         )
         self.quit_application(force=True)
 
+    def _retry_pending_memory(self):
+        from core.long_term_memory import has_pending_memory
+        if has_pending_memory():
+            self._maybe_consolidate_memory()
+
     def _maybe_consolidate_memory(self):
         if self.ai_client is None:
             return
@@ -1101,7 +1253,7 @@ class MainWindow(QMainWindow):
 
     def _on_memory_done(self, success: bool, message: str):
         if success and message:
-            self.log("🧠 长期记忆已更新")
+            self.log(f"🧠 {message}")
         elif message:
             logger.debug(f"长期记忆整理: {message}")
 
@@ -1201,10 +1353,15 @@ class MainWindow(QMainWindow):
         self._update_timer.stop()
         self._update_recheck_timer.stop()
         self._reply_poll_timer.stop()
+        self._stats_timer.stop()
+        if self._stats_worker:
+            self._stats_worker.wait(3000)
         if getattr(self, '_resource_timer', None) is not None:
             self._resource_timer.stop()
         if getattr(self, '_memory_check_timer', None) is not None:
             self._memory_check_timer.stop()
+        if getattr(self, '_memory_retry_timer', None) is not None:
+            self._memory_retry_timer.stop()
         self.comments_tab.shutdown()
         self.messages_tab.shutdown()
         if self._update_worker is not None and self._update_worker.isRunning():
@@ -1222,6 +1379,7 @@ class MainWindow(QMainWindow):
 
         leftover = []
         for worker in (
+            self._stats_worker,
             self._memory_worker,
             self._update_worker,
             self._update_download,

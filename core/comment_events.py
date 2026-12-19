@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import List, Dict, Any
 
@@ -21,6 +22,68 @@ class CommentEventCollector:
         self.config = config
         self.processed_rpids = processed_rpids
 
+        self.uid = 0
+        self._rotation = 0
+        self._last_scan = 0
+        self._unread = {}
+
+    async def sync_notifications(self, uid, own, replied):
+        sent = self.db.successful_reply_ids()
+        state = self.db.reply_checkpoint(uid)
+        since = state.get('since', int(time.time()) - 48 * 3600)
+        high = state.get('high', since)
+        cursor = state.get('cursor', {})
+        for _ in range(4):
+            page = await self.bili.reply_notifications(cursor)
+            items = page['items']
+            following = page['cursor']
+            entries = []
+            done = not items or following.get('is_end')
+            for notice in items:
+                timestamp = int(notice['reply_time'])
+                if timestamp < since:
+                    done = True
+                    continue
+                high = max(high, timestamp)
+                item = notice['item']
+                user = notice['user']
+                if item.get('business_id') != 1 or item.get('type') not in ('video', 'reply'):
+                    continue
+                target = int(item.get('target_id') or 0)
+                rid = int(item.get('source_id') or 0)
+                aid = int(item.get('subject_id') or 0)
+                if not rid or not aid or rid in own or str(user.get('mid')) == str(uid):
+                    continue
+                if item['type'] == 'reply' and target not in own:
+                    continue
+                match = re.search(r'BV[0-9A-Za-z]{10}', item.get('uri') or '')
+                entry = dict(
+                    rpid=rid, root_rpid=int(item.get('root_id') or target or rid),
+                    aid=aid, bvid=match.group() if match else '',
+                    user=user.get('nickname', ''), mid=user.get('mid'),
+                    content=item.get('source_content') or '',
+                    parent_content=item.get('target_reply_content') or '',
+                    root_content=item.get('root_reply_content') or '',
+                    video_title=item.get('title') or '', ctime=timestamp,
+                    type='reply' if target else 'own_video',
+                )
+                if rid in replied:
+                    entry['status'] = 'sent' if rid in sent else 'failed'
+                elif rid in self.processed_rpids:
+                    entry['status'] = 'skipped'
+                entries.append(entry)
+            if done:
+                state = {'since': high}
+            else:
+                next_cursor = {'id': following['id'], 'time': following['time']}
+                if next_cursor == cursor:
+                    raise ValueError('回复通知游标未前进')
+                cursor = next_cursor
+                state = {'since': since, 'high': high, 'cursor': cursor}
+            self.db.save_inbox(uid, entries, state)
+            if done:
+                break
+
     async def check_mentions(self) -> List[Dict[str, Any]]:
         """
         检查是否有人@我或回复我的评论
@@ -28,6 +91,7 @@ class CommentEventCollector:
         Returns:
             未处理的@提醒和回复列表
         """
+        self.uid = 0
         if not self.config.get('interaction.comment_monitor', False):
             return []
 
@@ -47,6 +111,24 @@ class CommentEventCollector:
                 self_name = self_info.get('name') or ''
             except Exception as exc:
                 logger.debug(f"获取当前账号信息失败: {exc}")
+
+            account = self_uid or getattr(getattr(self.bili, 'credential', None), 'dedeuserid', None)
+            self.uid = int(account) if str(account).isdigit() else 0
+            synced = False
+            if self.uid and hasattr(type(self.bili), 'unread_counts'):
+                self._unread = await self.bili.unread_counts()
+            if self.uid and hasattr(type(self.bili), 'reply_notifications'):
+                try:
+                    await self.sync_notifications(self.uid, own_rpids, already_replied)
+                    synced = True
+                except Exception as exc:
+                    logger.warning(f'回复通知读取中断，保留进度并继续扫描评论区: {exc}')
+
+            # 通知每轮核对。未读为零时仅降低补充扫描频率。
+            if (synced and self._last_scan and self._unread.get('reply') == 0
+                    and time.monotonic() - self._last_scan < 1800):
+                return []
+            self._last_scan = time.monotonic()
 
             # 1. 检查我发送的评论和回复是否有回复
             # 同一个视频只拉一次评论，把我在这条视频下的多个楼层合并成一次请求；
@@ -71,15 +153,14 @@ class CommentEventCollector:
             except (TypeError, ValueError):
                 max_threads = 12
             if max_threads > 0 and len(threads_by_aid) > max_threads:
-                threads_by_aid = dict(
-                    sorted(
-                        threads_by_aid.items(),
-                        key=lambda item: max(
-                            int(comment.get('rpid') or 0) for comment in item[1]
-                        ),
-                        reverse=True,
-                    )[:max_threads]
-                )
+                # 前半固定查最新发言，其余按发言时间轮换。
+                ids = list(threads_by_aid)
+                latest = max_threads // 2
+                pool = ids[latest:]
+                start = self._rotation % len(pool)
+                selected = ids[:latest] + (pool[start:] + pool[:start])[:max_threads - latest]
+                self._rotation = (start + max_threads - latest) % len(pool)
+                threads_by_aid = {aid: threads_by_aid[aid] for aid in selected}
 
             for aid, mine in threads_by_aid.items():
                 roots = {
@@ -100,12 +181,14 @@ class CommentEventCollector:
                     item.get('rpid'): item.get('content') or ''
                     for item in comments
                 }
-                thread_by_root = {}
+                history_by_id = {}
                 for item in comments:
                     item_root = item.get('root') or item.get('rpid')
                     if not item_root:
                         continue
-                    thread_by_root.setdefault(item_root, []).append({
+                    history_by_id[item.get('rpid')] = {
+                        'parent': item.get('parent') or item.get('root'),
+                        'root': item_root,
                         'is_me': (
                             (self_uid is not None and item.get('mid') == self_uid)
                             or (bool(self_name) and item.get('user') == self_name)
@@ -116,7 +199,7 @@ class CommentEventCollector:
                             item.get('content') or ''
                         )[:200],
                         'ctime': item.get('ctime') or 0,
-                    })
+                    }
 
                 for comment in comments:
                     root = comment.get('root', 0)
@@ -146,10 +229,17 @@ class CommentEventCollector:
                         continue
                     source = mine_by_rpid.get(parent) or mine_by_rpid.get(root) or {}
                     thread_root = root or source.get('rpid') or rpid
-                    thread_history = sorted(
-                        thread_by_root.get(thread_root, []),
-                        key=lambda row: row.get('ctime') or 0,
-                    )[-self.THREAD_CONTEXT_LIMIT:]
+                    thread_history = []
+                    cursor = rpid
+                    visited = set()
+                    while cursor and cursor not in visited and len(thread_history) < self.THREAD_CONTEXT_LIMIT:
+                        row = history_by_id.get(cursor)
+                        if not row or row['root'] != thread_root:
+                            break
+                        visited.add(cursor)
+                        thread_history.append(row)
+                        cursor = row['parent']
+                    thread_history.reverse()
                     mentions.append({
                         'rpid': rpid,
                         'root_rpid': thread_root,
@@ -406,12 +496,49 @@ class CommentEventCollector:
         except OSError:
             pass
 
+    async def _sync_at(self, seen):
+        state = self.db.reply_checkpoint(self.uid, cursor_id=-1)
+        cursor = state.get('cursor', {})
+        since = state.get('since', int(time.time()) - 48 * 3600)
+        high = state.get('high', since)
+        if (not cursor and self._unread.get('at') == 0
+                and time.time() - state.get('checked', 0) < 1800):
+            return []
+        collected = []
+        for _ in range(4):
+            items, following = await self.bili.at_page(cursor)
+            entries = []
+            for item in items:
+                timestamp = item['at_time']
+                high = max(high, timestamp)
+                rid = item['rpid']
+                if (timestamp < since or rid in seen or rid in self.processed_rpids
+                        or str(item['mid']) == str(self.uid)):
+                    continue
+                entries.append(dict(item, ctime=timestamp, is_direct_at=True))
+            done = following.get('is_end') or int(following.get('time') or 0) < since
+            if done:
+                state = {'since': high, 'checked': int(time.time())}
+            else:
+                next_page = {'id': following['id'], 'time': following['time']}
+                if next_page == cursor:
+                    raise ValueError('@通知游标未前进')
+                cursor = next_page
+                state = {'since': since, 'high': high, 'cursor': cursor}
+            self.db.save_inbox(self.uid, entries, state, cursor_id=-1)
+            collected.extend(entries)
+            if done:
+                break
+        return collected
+
     async def check_at_messages(self) -> List[Dict[str, Any]]:
         """Read direct @ notifications, including comments in new threads."""
         if not self.config.get('interaction.comment_monitor', False):
             return []
         try:
             seen = self._load_at_seen()
+            if self.uid and hasattr(type(self.bili), 'at_page'):
+                return await self._sync_at(seen)
             items = await self.bili.get_at_messages(since_time=0)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"读取@消息失败: {exc}")

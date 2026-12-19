@@ -283,6 +283,14 @@ class AIClient:
                     )
                 except Exception as e:  # noqa: BLE001
                     last_error = e
+                    # 部分中转服务把推理耗尽预算包装为 502，而非 finish_reason。
+                    if ('whole output spent on reasoning' in str(e).lower()
+                            and escalation < self.output_retries and budget < self.max_output_tokens):
+                        budget = min(self.max_output_tokens, budget * 2)
+                        escalation += 1
+                        escalated = True
+                        logger.warning(f'推理耗尽输出预算，本次请求提高到 {budget} 重试')
+                        break
                     if self._is_loop_closed(e) and hasattr(self, '_client_loop'):
                         # 让下一次尝试重新构建客户端。
                         self._client_loop = None

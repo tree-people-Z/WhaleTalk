@@ -10,6 +10,25 @@ from utils.database import Database
 
 
 class DiaryContextTests(unittest.TestCase):
+    def test_reply_only_uses_relevant_experience(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(str(Path(directory) / 'context.db'))
+            try:
+                db.upsert_growth_item('interaction', '睡不着', '先听对方说')
+                db.upsert_growth_item('knowledge', '煮饭', '锅里有水汽')
+                with patch.object(free_context, 'load_recent_diaries') as diaries, \
+                        patch.object(free_context, 'load_memory') as memory:
+                    context = free_context.build_agent_context(
+                        {}, db=db, event={'content': '今晚睡不着'}
+                    )
+                diaries.assert_not_called()
+                memory.assert_not_called()
+                self.assertIn('先听对方说', context)
+                self.assertNotIn('锅里有水汽', context)
+                self.assertNotIn('刷视频偏好', context)
+            finally:
+                db.close()
+
     def test_recent_diaries_keep_each_day_and_latest_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

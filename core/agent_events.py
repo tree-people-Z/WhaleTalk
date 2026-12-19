@@ -46,10 +46,9 @@ def filter_agent_events(db, method: str, params: dict, result: Any) -> Any:
         elif method == 'get_private_messages':
             talker_id = params.get('talker_id') or ''
             timestamp = item.get('timestamp') or 0
-            # 同一会话里同一个时间戳只能是同一条消息；以前把内容也算进
-            # 去重键，对方连发两句“大肥鱼”就会被当成两条新私信。
-            key = f'dm:{talker_id}:{timestamp}'
             event_type = 'dm'
+            identity = item.get('msg_key') or item.get('msg_seqno') or timestamp
+            key = f'dm:{talker_id}:{identity}'
         else:
             key = f'comment:{rpid}'
             event_type = 'comment'

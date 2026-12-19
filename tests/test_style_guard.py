@@ -48,9 +48,27 @@ class StyleGuardTests(unittest.IsolatedAsyncioTestCase):
             for item in issues
         ))
 
-    def test_plain_speech_has_no_ai_issues(self):
+    def test_acknowledgement_is_flagged(self):
         self.assertEqual(
             find_style_issues('这句我认，下次我先把锅里的火关了。', [], []),
+            ['“我认”这种收尾表态已经用滥了，直接说事'],
+        )
+
+    def test_reused_acknowledgement_closers_are_flagged(self):
+        for text in (
+            '这句我认，下次先关火。',
+            '行，这次认了。',
+            '这条我记下了。',
+            '这个我服了。',
+        ):
+            issues = find_style_issues(text, [], [])
+            self.assertTrue(any('收尾表态' in item for item in issues), text)
+        self.assertEqual(
+            find_style_issues('我承认这次是我急了。', [], []),
+            [],
+        )
+        self.assertEqual(
+            find_style_issues('我认真看完了，也认同这个说法。', [], []),
             [],
         )
 
@@ -96,6 +114,15 @@ class StyleGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result, '一个全新的评论')
         self.assertEqual(ai.calls, 0)
+
+    async def test_rewrite_cannot_swap_closers(self):
+        result = await prepare_outgoing_text(
+            _FakeAI('齿轮转对了，这点我认。'), _FakeDB([]), _FakeConfig(),
+            '齿轮转对了，我记下了。',
+        )
+        self.assertEqual(result, '齿轮转对了。')
+        self.assertEqual(clean_rewrite('好呀', '好呀，我认。'), '好呀')
+        self.assertEqual(find_style_issues('我确认了时间。', [], []), [])
 
     async def test_issue_triggers_one_rewrite(self):
         ai = _FakeAI('这镜头切得真稳，我盯着看了两遍。')

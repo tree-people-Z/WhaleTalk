@@ -120,6 +120,8 @@ class PrivateChatState(Base):
     id = Column(Integer, primary_key=True)
     talker_id = Column(Integer, unique=True, index=True)
     last_replied_ts = Column(Integer, default=0)
+    last_seqno = Column(Integer, default=0)
+    last_msg_key = Column(String(100), default='')
     updated_at = Column(DateTime, default=datetime.now)
 
 
@@ -205,3 +207,12 @@ class GrowthItem(Base):
     last_used_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.now, index=True)
     last_seen_at = Column(DateTime, default=datetime.now)
+
+
+class ReplyInbox(Base):
+    __tablename__ = 'reply_inbox'
+    uid = Column(Integer, primary_key=True)
+    rpid = Column(Integer, primary_key=True)
+    payload = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False)
+    updated = Column(DateTime, default=datetime.now, onupdate=datetime.now)

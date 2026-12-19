@@ -72,6 +72,19 @@ class _ReasoningCompletions:
 
 
 class AIClientRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reasoning_proxy_error_raises_budget_within_limit(self):
+        from unittest.mock import AsyncMock
+
+        client = _client(None, retries=0)
+        client.max_output_tokens = 8000
+        client.output_retries = 3
+        client._request_once = AsyncMock(side_effect=[
+            RuntimeError('502 whole output spent on reasoning'),
+            ('完成', 'stop', 0),
+        ])
+        self.assertEqual(await client.chat([], max_tokens=6000), '完成')
+        self.assertEqual([c.args[2] for c in client._request_once.await_args_list], [6000, 8000])
+
     async def test_transient_error_is_retried(self):
         completions = _FlakyCompletions(failures=2)
         result = await _client(completions).chat([{'role': 'user', 'content': 'hi'}])

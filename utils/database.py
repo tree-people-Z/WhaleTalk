@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -26,6 +27,7 @@ from utils.db_models import (  # noqa: F401 - 向后兼容的重新导出
     MemoryEvent,
     ObservedText,
     PrivateChatState,
+    ReplyInbox,
     SearchKeywordRecord,
     ThreadState,
     VideoRecord,
@@ -211,16 +213,43 @@ class Database:
         ).first()
         return int(state.last_replied_ts or 0) if state else 0
 
-    def set_dm_state(self, talker_id: int, timestamp: int) -> None:
+    def dm_position(self, talker_id):
+        state = self.session.query(PrivateChatState).populate_existing().filter_by(
+            talker_id=int(talker_id)
+        ).first()
+        if not state:
+            return (0, 0, '')
+        return (state.last_replied_ts or 0, state.last_seqno or 0, state.last_msg_key or '')
+
+    def set_dm_state(self, talker_id: int, timestamp: int, seqno=0, msg_key='') -> None:
         state = self.session.query(PrivateChatState).filter_by(
             talker_id=int(talker_id)
         ).first()
         if state is None:
             state = PrivateChatState(talker_id=int(talker_id))
             self.session.add(state)
+        elif (seqno and state.last_seqno and seqno < state.last_seqno) or (
+            timestamp < (state.last_replied_ts or 0) and not seqno
+        ):
+            return
         state.last_replied_ts = int(timestamp or 0)
+        state.last_seqno = int(seqno or 0)
+        state.last_msg_key = str(msg_key or '')
         state.updated_at = datetime.now()
         self.session.commit()
+
+    def peer_messages(self, uid, channel, since):
+        return self.session.query(MemoryEvent.created_at, MemoryEvent.content).filter(
+            MemoryEvent.user_mid == uid, MemoryEvent.event_type == channel,
+            MemoryEvent.created_at >= since, MemoryEvent.outcome == 'sent',
+        ).order_by(MemoryEvent.id.desc()).limit(4).all()
+
+    def recent_dm_replies(self, uid):
+        rows = self.session.query(MemoryEvent.my_content).filter(
+            MemoryEvent.user_mid == uid, MemoryEvent.event_type == 'dm',
+            MemoryEvent.outcome == 'sent',
+        ).order_by(MemoryEvent.id.desc()).limit(50).all()
+        return [text for (text,) in rows if text]
 
     def get_recent_memory_events(self, limit: int = 50) -> List[Dict[str, Any]]:
         events = self.session.query(MemoryEvent)\
@@ -228,6 +257,7 @@ class Database:
             .limit(limit).all()
         return [{
             'event_type': event.event_type,
+            'outcome': event.outcome,
             'user_name': event.user_name,
             'user_mid': event.user_mid,
             'content': event.content,
@@ -299,6 +329,15 @@ class Database:
         quota.runs_completed += 1
         quota.last_run_at = datetime.now()
         self.session.commit()
+
+    def has_video_post(self, aid, bvid):
+        from sqlalchemy import or_
+        return self.session.query(CommentRecord.id).filter(
+            CommentRecord.comment_type == 'post',
+            CommentRecord.success.is_(True),
+            or_(CommentRecord.aid == aid if aid else False,
+                CommentRecord.bvid == bvid if bvid else False),
+        ).first() is not None
 
     def has_commented_video(self, bvid: str) -> bool:
         """是否已经在某个视频下发过顶层评论。"""
@@ -466,12 +505,16 @@ class Database:
         if changed:
             self.session.commit()
 
-    def mark_agent_events_handled(self, event_types: Optional[List[str]] = None) -> int:
+    def mark_agent_events_handled(self, event_types: Optional[List[str]] = None, *, key_prefix=None, keys=None) -> int:
         query = self.session.query(AgentEvent).filter(
             AgentEvent.status == 'delivered'
         )
         if event_types:
             query = query.filter(AgentEvent.event_type.in_(event_types))
+        if key_prefix:
+            query = query.filter(AgentEvent.event_key.startswith(key_prefix))
+        if keys is not None:
+            query = query.filter(AgentEvent.event_key.in_(keys))
         now = datetime.now()
         count = query.update(
             {AgentEvent.status: 'handled', AgentEvent.handled_at: now},
@@ -600,15 +643,72 @@ class Database:
 
         return results
 
+    def successful_reply_ids(self):
+        return {parent or root for parent, root in self.session.query(
+            CommentRecord.parent_rpid, CommentRecord.thread_root
+        ).filter_by(comment_type='reply', success=True) if parent or root}
+
+    def reply_inbox(self, uid, pending=False):
+        query = self.session.query(ReplyInbox).filter(
+            ReplyInbox.uid == uid, ReplyInbox.rpid > 0
+        )
+        if pending:
+            query = query.filter(ReplyInbox.status == 'pending')
+        rows = query.order_by(ReplyInbox.updated.desc()).limit(200)
+        return [dict(json.loads(row.payload), status=row.status, updated=row.updated)
+                for row in rows]
+
+    def inbox_status(self, uid, rpid):
+        row = self.session.get(ReplyInbox, (uid, rpid), populate_existing=True)
+        return row.status if row else None
+
+    def reply_checkpoint(self, uid, cursor_id=0):
+        row = self.session.get(ReplyInbox, (uid, cursor_id))
+        return json.loads(row.payload) if row else {}
+
+    def save_inbox(self, uid, entries, checkpoint=None, cursor_id=0):
+        # rpid 0 和 -1 分别保存回复和 @ 的分页位置，与同一页的通知一起提交。
+        try:
+            for entry in entries:
+                key = (uid, int(entry['rpid']))
+                row = self.session.get(ReplyInbox, key)
+                if row is None:
+                    self.session.add(ReplyInbox(
+                        uid=uid, rpid=key[1], status=entry.get('status', 'pending'),
+                        payload=json.dumps(entry, ensure_ascii=False, default=str),
+                    ))
+                elif entry.get('status') and (row.status == 'pending' or entry['status'] == 'sent'):
+                    row.status = entry['status']
+            if checkpoint is not None:
+                self.session.merge(ReplyInbox(
+                    uid=uid, rpid=cursor_id, status='cursor', payload=json.dumps(checkpoint),
+                ))
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def has_comment_reply_attempt(self, target: int) -> bool:
+        from sqlalchemy import and_, or_
+
+        return self.session.query(CommentRecord.id).filter(
+            CommentRecord.comment_type == 'reply',
+            or_(
+                CommentRecord.parent_rpid == target,
+                and_(
+                    or_(CommentRecord.parent_rpid.is_(None), CommentRecord.parent_rpid == 0),
+                    CommentRecord.thread_root == target,
+                ),
+            ),
+        ).first() is not None
+
     def get_replied_comment_ids(self) -> set:
         """读取已回复过的原评论ID，避免重启后重复回复。"""
         # 发送失败也留记录：同一条父评论不能再自动试第二遍，否则模型会换个
         # 说法重发，评论区里就会出现两三条意思一样的回复。
-        return {
-            row[0] for row in self.session.query(CommentRecord.parent_rpid)
-            .filter(CommentRecord.comment_type == 'reply',
-                    CommentRecord.parent_rpid.isnot(None)).all()
-        }
+        return {parent or root for parent, root in self.session.query(
+            CommentRecord.parent_rpid, CommentRecord.thread_root
+        ).filter_by(comment_type='reply') if parent or root}
 
     def get_own_comment_rpids(self) -> set:
         """读取自己发出过的评论/回复 rpid，避免把自己当作回复对象。"""
@@ -706,6 +806,8 @@ class Database:
         row = self.session.query(GrowthItem).filter_by(key=key).first()
         now = datetime.now()
         if row:
+            if source == 'public_chat' and not row.enabled:
+                return None
             row.content = str(content or row.content or '')[:500]
             row.example = str(example or row.example or '')[:300]
             row.weight = min(200, int(row.weight or 0) + 10)
@@ -749,6 +851,8 @@ class Database:
                 'content': row.content or '',
                 'example': row.example or '',
                 'weight': int(row.weight or 0),
+                'source': row.source,
+                'last_seen_at': row.last_seen_at,
                 'use_count': int(row.use_count or 0),
                 'last_used_at': row.last_used_at,
                 'created_at': row.created_at,
@@ -795,7 +899,9 @@ class Database:
 
     def prune_growth_items(self, max_items: int = 60) -> int:
         max_items = max(10, int(max_items))
-        rows = self.session.query(GrowthItem).order_by(
+        rows = self.session.query(GrowthItem).filter(
+            GrowthItem.source != 'community_glossary',
+        ).order_by(
             GrowthItem.enabled.desc(),
             GrowthItem.weight.desc(),
             GrowthItem.last_seen_at.desc(),
@@ -877,6 +983,8 @@ class Database:
         posts = {date: 0 for date in dates}
         replies = {date: 0 for date in dates}
         runs = {date: 0 for date in dates}
+        coins = dict.fromkeys(dates, 0)
+        follows = dict.fromkeys(dates, 0)
 
         rows = self.session.query(
             func.date(CommentRecord.created_at),
@@ -897,15 +1005,29 @@ class Database:
             else:
                 posts[key] += int(count or 0)
 
-        run_rows = self.session.query(
-            func.date(AgentSession.created_at), func.count(AgentSession.id)
-        ).filter(AgentSession.created_at >= start).group_by(
-            func.date(AgentSession.created_at)
-        ).all()
-        for day, count in run_rows:
-            key = str(day)[:10]
-            if key in runs:
-                runs[key] = int(count or 0)
+        run_rows = self.session.query(AgentSession.created_at, AgentSession.actions_json).filter(
+            AgentSession.created_at >= start
+        )
+        for when, raw in run_rows:
+            key = when.date().isoformat()
+            if key not in runs:
+                continue
+            runs[key] += 1
+            try:
+                actions = json.loads(raw or '[]')
+            except ValueError:
+                continue
+            if not isinstance(actions, list):
+                continue
+            for action in actions:
+                if not isinstance(action, str) or not action.endswith('：成功'):
+                    continue
+                if action.startswith('关注UP主 '):
+                    follows[key] += 1
+                elif action.startswith('投币视频 '):
+                    amount = re.search(r'（(\d+) 枚）', action)
+                    if amount:
+                        coins[key] += int(amount[1])
 
         return {
             'dates': dates,
@@ -913,6 +1035,8 @@ class Database:
             'replies': [replies[date] for date in dates],
             'sent': [posts[date] + replies[date] for date in dates],
             'runs': [runs[date] for date in dates],
+            'coins': list(coins.values()),
+            'follows': list(follows.values()),
         }
 
     def get_today_agent_runs(self) -> int:

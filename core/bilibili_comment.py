@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from bilibili_api import comment
+from bilibili_api import comment, session
 from bilibili_api.comment import OrderType
 from loguru import logger
 
@@ -34,6 +34,39 @@ class BiliCommentMixin:
         add(content.get('picture'))
         add(content.get('pic'))
         return urls[:6]
+
+    async def reply_notifications(self, cursor):
+        await self._pace_comment_request()
+        return await session.get_replies(
+            self.credential, last_reply_id=cursor.get('id'), reply_time=cursor.get('time')
+        )
+
+    async def _sub_pages(self, aid, root):
+        thread = comment.Comment(
+            oid=aid, type_=comment.CommentResourceType.VIDEO,
+            rpid=root, credential=self.credential,
+        )
+        replies = []
+        seen = set()
+        for page in range(1, 6):
+            if page > 1:
+                await self._pace_comment_request()
+            try:
+                data = await thread.get_sub_comments(page_index=page, page_size=20)
+            except Exception:
+                if not replies:
+                    raise
+                logger.warning(f'楼中楼后续分页失败 root={root}, page={page}')
+                break
+            batch = (data or {}).get('replies') or []
+            before = len(seen)
+            for item in batch:
+                if item and item.get('rpid') not in seen:
+                    seen.add(item.get('rpid'))
+                    replies.append(item)
+            if len(batch) < 20 or before == len(seen):
+                break
+        return replies
 
     async def get_comments(
         self,
@@ -100,14 +133,7 @@ class BiliCommentMixin:
                 root_rpid = c.get('rpid')
                 if root_rpid and include_replies and (root_rpids is None or root_rpid in root_rpids):
                     try:
-                        sub_data = await comment.Comment(
-                            oid=aid,
-                            type_=comment.CommentResourceType.VIDEO,
-                            rpid=root_rpid,
-                            credential=self.credential
-                        ).get_sub_comments(page_index=1, page_size=20)
-                        sub_replies = (sub_data.get('replies') or []) if isinstance(sub_data, dict) else []
-                        entries.extend(sub_replies)
+                        entries.extend(await self._sub_pages(aid, root_rpid))
                         fetched_roots.add(root_rpid)
                     except Exception as exc:
                         logger.debug(f"获取楼中楼失败 aid={aid}, root={root_rpid}: {exc}")
@@ -130,13 +156,7 @@ class BiliCommentMixin:
                 seen = {item['rpid'] for item in comments if item.get('rpid')}
                 for root_rpid in root_rpids - fetched_roots:
                     try:
-                        sub_data = await comment.Comment(
-                            oid=aid,
-                            type_=comment.CommentResourceType.VIDEO,
-                            rpid=root_rpid,
-                            credential=self.credential
-                        ).get_sub_comments(page_index=1, page_size=20)
-                        for entry in (sub_data.get('replies') or []) if isinstance(sub_data, dict) else []:
+                        for entry in await self._sub_pages(aid, root_rpid):
                             if not entry or entry.get('rpid') in seen:
                                 continue
                             comments.append({

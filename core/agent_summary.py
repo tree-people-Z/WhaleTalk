@@ -64,10 +64,20 @@ def summary_mismatch(summary: str, actions: list) -> list:
         ('收藏', ('收藏',), ('收藏',)),
         ('私信', ('发送私信', '发了私信', '回了私信', '回复.{0,6}私信', '私信.{0,6}(回|发)'),
          ('发送私信',)),
-        ('关注', ('关注',), ('关注',)),
         ('弹幕', ('弹幕',), ('发送弹幕',)),
     ]
     missing = []
+    for name, pattern, label in (
+        ('关注', r'关注了|新关注|成功关注|顺手关注|并关注|已关注', '关注UP主'),
+        ('投币', r'投了?币|投了?[一二两12]枚?硬?币', '投币视频'),
+    ):
+        claimed = any(
+            re.search(pattern, part)
+            and not re.search(r'没|未|不投|不关注|失败|跳过|已投满|之前|已经关注|原来就|无需', part)
+            for part in re.split(r'[，。；,;\n]', summary)
+        )
+        if claimed and not any(a.startswith(label) and a.endswith('成功') for a in actions):
+            missing.append(name)
     for claim, patterns, markers in claims:
         if not any(re.search(pattern, summary) for pattern in patterns):
             continue

@@ -22,6 +22,10 @@ DSML_TEXT = (
 
 
 class AgentProtocolTests(unittest.TestCase):
+    def test_non_object_arguments_before_another_field(self):
+        malformed = DSML_TEXT.replace('{"keyword": "DeepSeek", "order": "pubdate"}', 'true')
+        self.assertIsNone(parse_json_decision(malformed.replace('name="method"', 'name="keyword"')))
+
     def test_parses_deepseek_dsml(self):
         decision = parse_json_decision(DSML_TEXT)
         self.assertEqual(decision['action'], 'tool')

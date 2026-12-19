@@ -115,6 +115,12 @@ class EvolutionParseTests(unittest.TestCase):
 
 
 class EvolutionLearnTests(unittest.IsolatedAsyncioTestCase):
+    def test_staged_reactions_are_not_learned(self):
+        titles = ['被夸选得好，就说自己当时其实犹豫过', '别人晒照片就假装计较',
+                  '每次都回“带我一个”', '问到原曲就说曲名']
+        items = [{'kind': 'interaction', 'title': t, 'content': '接话时使用'} for t in titles]
+        self.assertEqual([i['title'] for i in parse_items(json.dumps({'items': items}))], titles[-1:])
+
     async def test_learn_stores_items_and_writes_state(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -280,6 +286,44 @@ class LearningFocusTests(unittest.TestCase):
                 titles = [item['title'] for item in db.get_growth_items()]
                 self.assertEqual(removed, 1)
                 self.assertEqual(titles, ['煮饭冒白雾别急着掀盖'])
+            finally:
+                db.close()
+
+    def test_acknowledgement_tics_are_not_learned(self):
+        payload = {
+            'items': [
+                {
+                    'kind': 'language',
+                    'title': '先认一半再顶回去',
+                    'content': '被说中时先说一句我认，再留半句自己的。',
+                    'example': '这句我认。不过下一句，我还是想犟一下。',
+                },
+                {
+                    'kind': 'language',
+                    'title': '短句分开说',
+                    'content': '一句太长就断开，中间可以停一下。',
+                    'example': '雾起来别掀盖。掀早了，这锅就夹生了。',
+                },
+            ]
+        }
+        items = parse_items(json.dumps(payload, ensure_ascii=False))
+        self.assertEqual([item['title'] for item in items], ['短句分开说'])
+
+    def test_prune_style_tics_disables_old_items(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(str(Path(directory) / 'growth.db'))
+            try:
+                db.upsert_growth_item(
+                    'language', '先认一半再顶回去',
+                    '被说中时先认，但别把立场全让掉。',
+                    example='这句我认。不过下一句，我还是想犟一下。')
+                db.upsert_growth_item(
+                    'language', '短句分开说',
+                    '一句太长就断开。', example='雾起来别掀盖。')
+                removed = self_evolution.prune_style_tics(db)
+                titles = [item['title'] for item in db.get_growth_items()]
+                self.assertEqual(removed, 1)
+                self.assertEqual(titles, ['短句分开说'])
             finally:
                 db.close()
 

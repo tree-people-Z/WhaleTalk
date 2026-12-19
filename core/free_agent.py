@@ -10,6 +10,7 @@ from typing import Any, Dict
 
 from loguru import logger
 
+from core.chat_rhythm import advance_dm, dm_position, dm_seen
 from core.agent_events import filter_agent_events
 from core.agent_protocol import (
     normalize_bvid,
@@ -73,6 +74,7 @@ class FreeAgent:
         self.bili_tool = BiliTool(bili_api, db, config)
         self._stop = None
         self._seen_io = set()
+        self._dm_incoming = {}
         self.self_uid = None
         self.self_name = ''
         self.enable_frame_analysis = bool(
@@ -123,8 +125,9 @@ class FreeAgent:
         keyword_hint = self._keyword_hint()
         hint_block = f'{keyword_hint}\n\n' if keyword_hint else ''
         return (
-            f'{build_agent_context(self.config)}\n\n'
+            f'{build_agent_context(self.config, db=self.db)}\n\n'
             f'{hint_block}'
+            f'{self.bili_tool.support_prompt()}\n'
             f'# 你的B站账号\n'
             f'账号名：{self_name}，UID：{self_uid}。\n'
             '视频信息里 owner_mid 等于这个 UID，或者评论里 mid 等于这个 UID，'
@@ -148,25 +151,111 @@ class FreeAgent:
             params = nested
         return params if isinstance(params, dict) else {}
 
+    def _pending_sessions(self, sessions):
+        """只让自主浏览看到尚未处理的入站会话，不依赖平台未读数。"""
+        if not self.config.get('interaction.reply_private_messages', True):
+            return []
+        pending = []
+        for session in sessions:
+            if not isinstance(session, dict) or session.get("archived_read"):
+                continue
+            uid = safe_int(session.get('talker_id'))
+            sender = safe_int(session.get('last_sender_uid'))
+            if not uid or str(uid).startswith('844424930') or (sender and sender != uid):
+                continue
+            ts = safe_int(session.get('last_timestamp'))
+            # 部分会话仅有微秒级 top_ts，消息进度以秒计。
+            while ts >= 10**11:
+                ts //= 1000
+            cursor = dm_position(self.db, uid)
+            if ts and dm_seen(dict(session, timestamp=ts), cursor):
+                continue
+            if not ts and not safe_int(session.get('unread')):
+                continue
+            pending.append(session)
+        return pending
+
     async def _call_tool(self, name: str, args: dict) -> Any:
         if not isinstance(args, dict):
             return {'error': 'arguments 必须是对象'}
+        original_args = args
         args = sanitize_arguments(args)
         if name == 'bili_api':
             method = str(args.get('method') or '')
             params = self._unwrap_arguments(
                 args.get('arguments') or args.get('params') or {}
             )
+            talker = safe_int(params.get('talker_id'), 0)
+            dm_event = None
+            if method == 'send_private_message':
+                from core.chat_rhythm import END, record
+                from core.conversation_agent import _SKIP_REQUEST
+                if not self.config.get('interaction.reply_private_messages', True):
+                    return {'error': '已关闭私信回复'}
+                incoming = self._dm_incoming.get(talker)
+                if not incoming:
+                    return {'error': '没有新的待回复私信'}
+                dm_event = dict(self._dm_incoming.get(talker, {}), scope='dm', talker_id=talker)
+                topic = str(dm_event.get('content') or '').strip()
+                if _SKIP_REQUEST.search(topic) or (not dm_event.get('image_url') and END.fullmatch(topic)):
+                    record(dm_event)
+                    if self.db is not None:
+                        advance_dm(self.db, talker, incoming)
+                    self._dm_incoming[talker] = {}
+                    return {'error': '本轮对话已经结束，不再发送私信'}
             if method in {'post_comment', 'send_private_message', 'send_danmaku'}:
                 original = str(params.get('text') or '')
                 if original:
                     rewritten = await prepare_outgoing_text(
-                        self.ai, self.db, self.config, original, purpose=method
+                        self.ai, self.db, self.config, original,
+                        purpose=('reply_comment' if method == 'post_comment' and
+                                 (params.get('parent_rpid') or params.get('root_rpid')) else method),
+                        event=dm_event,
                     )
                     if rewritten != original:
                         params = dict(params)
                         params['text'] = rewritten
+                        original_args['arguments'] = params
+            if dm_event and self.db is not None:
+                if dm_seen(dm_event, dm_position(self.db, talker)):
+                    self._dm_incoming.pop(talker, None)
+                    return {'error': '私信已处理，不再回复'}
             result = await self.bili_tool.call(method, params)
+            if method == 'get_private_sessions' and isinstance(result, list):
+                return self._pending_sessions(result)
+            if talker and method == 'get_private_messages' and isinstance(result, list):
+                from core.chat_rhythm import END, dm_batch, record
+                from core.conversation_agent import _SKIP_REQUEST
+                cursor = dm_position(self.db, talker)
+                batch, history = dm_batch(result, talker, cursor)
+                self._dm_incoming.pop(talker, None)
+                if not batch:
+                    return []
+                topic = batch['content']
+                if _SKIP_REQUEST.search(topic) or (not batch['image_url'] and END.fullmatch(topic)):
+                    if self.db is not None:
+                        advance_dm(self.db, talker, batch)
+                    record({'scope': 'dm', 'content': topic})
+                    return []
+                fresh = filter_agent_events(self.db, method, params, result[len(history):])
+                if not fresh:
+                    return []
+                self._dm_incoming[talker] = batch
+                return fresh
+            if talker and method == 'send_private_message' and result is True and self.db is not None:
+                incoming = self._dm_incoming.get(talker, {})
+                self._dm_incoming[talker] = {}
+                if incoming:
+                    record(dm_event, str(params.get('text') or ''))
+                try:
+                    self.db.add_memory_event(
+                        'dm', user_mid=talker, user_name=f'UID {talker}',
+                        content=incoming.get('content') or '', my_content=params.get('text') or '',
+                    )
+                    if incoming:
+                        advance_dm(self.db, talker, incoming)
+                except Exception as exc:
+                    logger.warning(f'私信已发送，保存互动记录失败: {exc}')
             if result is True and params.get('text'):
                 record_growth_usage(str(params['text']), self.db)
             return filter_agent_events(self.db, method, params, result)
@@ -558,7 +647,7 @@ class FreeAgent:
         # 以前这种结果会被算成“成功”，写进日志、界面和数据库的总结里。
         if result is None or result is False:
             return False
-        if isinstance(result, dict) and result.get('error'):
+        if isinstance(result, dict) and (result.get('error') or result.get('skipped')):
             return False
         return True
 
@@ -636,6 +725,7 @@ class FreeAgent:
             'coin_video': '投币视频',
             'share_video': '分享视频',
             'follow_video_author': '关注UP主',
+            'follow_user': '关注UP主',
             'add_to_watch_later': '稍后再看',
             'send_private_message': '发送私信',
             'send_danmaku': '发送弹幕',
@@ -663,6 +753,13 @@ class FreeAgent:
             if title:
                 target += f'《{self._clip(title, 32)}》'
         detail = f'{label}{target}'
+        if isinstance(result, dict):
+            if result.get('skipped'):
+                return f'{detail}：跳过（{result["skipped"]}）'
+            if result.get('coins'):
+                detail += f'（{result["coins"]} 枚）'
+                if result.get('previous'):
+                    detail += f'（此前 {result["previous"]} 枚，追加到 {result["target"]} 枚）'
         if method in {'post_comment', 'send_private_message', 'send_danmaku'}:
             text = self._clip(str(params.get('text') or ''), 40)
             if text:
@@ -679,6 +776,7 @@ class FreeAgent:
         self._stop = asyncio.Event()
         # 写操作上限是“单轮”限制，不能跨轮累计。
         self.bili_tool.reset_writes()
+        self._dm_incoming.clear()
         self._vision_failed_this_round = False
         self_info = {}
         try:
@@ -812,12 +910,18 @@ class FreeAgent:
                         params.get('root_rpid') or params.get('parent_rpid')
                     ):
                         try:
-                            self.db.mark_agent_events_handled(['at', 'comment'])
+                            target = safe_int(params.get('parent_rpid') or params.get('root_rpid'), 0)
+                            if target:
+                                self.db.mark_agent_events_handled(
+                                    ['at', 'comment'], keys=[f'at:{target}', f'comment:{target}']
+                                )
                         except Exception as exc:  # noqa: BLE001
                             logger.debug(f'标记评论事件已处理失败: {exc}')
                     elif method == 'send_private_message' and result is True:
                         try:
-                            self.db.mark_agent_events_handled(['dm'])
+                            talker = safe_int(params.get('talker_id'), 0)
+                            if talker:
+                                self.db.mark_agent_events_handled(['dm'], key_prefix=f'dm:{talker}:')
                         except Exception as exc:  # noqa: BLE001
                             logger.debug(f'标记私信事件已处理失败: {exc}')
                 if (tool == 'bili_api'
@@ -825,9 +929,14 @@ class FreeAgent:
                         and result is True):
                     comments += 1
                 messages.append({'role': 'assistant', 'content': response})
+                support = ''
+                if (tool == 'inspect_video' and isinstance(result, dict)
+                        and result.get('aid') and not result.get('is_own')):
+                    support = self.bili_tool.support_prompt()
                 messages.append({
                     'role': 'user',
                     'content': '工具结果：' + BiliTool.dump(result, 3500)
+                    + ('\n' + support if support else '')
                     + '\n继续，或 finish。',
                 })
         finally:

@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from core.chat_rhythm import FEEDBACK
+
 from core.system_prompts import load_prompt
 from utils.persona_defaults import load_configured_persona
 
@@ -58,6 +60,19 @@ _SOCIAL_TOPICS = (
     '道歉', '认错', '拒绝', '答应', '礼貌', '面子', '台阶', '帮忙',
     '陪', '聊天', '寒暄', '客气', '请客', '礼物', '打招呼', '称呼',
     '邻居', '同事', '长辈', '孩子', '吵架', '和好', '道歉',
+)
+# 这些是表态套话，不是“怎么说话”的经验。以前被当成个人风格收进来，
+# 结果每条回复都拿一句“我认/我记下了”收尾，反而更像模板。
+_STAGED_REACTION = re.compile(
+    r'(?<!不要)(?<!不用)(?<!别)(?:假装|装作|佯装|编造自己|虚构自己)'
+    r'|(?:就说|声称|自称|谎称|编个|说自己).{0,16}(?:当时|也曾|以前|小时候|犹豫过|纠结过|试过|经历过)'
+    r'|(?:一律|每次|固定|直接用|统一用).{0,6}(?:回|说|接|开头|收尾).{0,4}[“「"]'
+)
+_TIC_PATTERNS = (
+    r'我认(?:了|一半|输)?(?=[，。！？、；,.!?;…~～\s]|$)',
+    r'(?<!承)认了(?!真)', r'先认一半',
+    r'我记(?:下|住)?了', r'记下了', r'记住了',
+    r'我服(?:了|输)?', r'认的是你本人',
 )
 
 KIND_TITLES = {
@@ -169,9 +184,15 @@ def parse_items(text: str) -> List[Dict[str, str]]:
         if len(title) < 2 or _DIGITS_RE.match(title):
             continue
         joined = f'{title} {content} {example}'
+        if _STAGED_REACTION.search(joined):
+            continue
         if _URL_RE.search(joined) or _CONTACT_RE.search(joined):
             continue
         folded = joined.casefold()
+        if kind in ('language', 'value', 'interaction') and any(
+            re.search(pattern, joined) for pattern in _TIC_PATTERNS
+        ):
+            continue
         if kind == 'knowledge':
             # 知识只留生活常识；工具/评测/工作流类结论不进成长档案。
             if any(word in folded for word in _OFF_TOPIC):
@@ -201,48 +222,26 @@ def parse_items(text: str) -> List[Dict[str, str]]:
 
 def _learning_material(db, config) -> Dict[str, str]:
     observed = db.get_observed_texts(since_days=7, limit=160)
+    own = {text[:180] for text in db.get_recent_own_comments(limit=200)}
+    observed = [item for item in observed if item['text'][:180] not in own
+                and item.get('source') in {'comment', 'get_comments', 'get_comment_thread',
+                                           'get_at_messages', 'inspect_video'}]
     observed_text = '\n'.join(
         f'- {item["text"][:180]}' for item in observed[:120]
     )[:9000]
-    own = db.get_recent_own_comments(limit=40)
-    own_text = '\n'.join(f'- {text[:180]}' for text in own)[:5000]
-    events = db.get_recent_memory_events(limit=40)
-    event_text = '\n'.join(
-        f'- [{item.get("event_type")}] {item.get("user_name") or "网友"}: '
-        f'{str(item.get("content") or "")[:120]} → '
-        f'{str(item.get("my_content") or "")[:120]}'
-        for item in events
-    )[:6000]
-    # 运行总结是“干了什么活”，不是“怎么说话”。只保留很少一点，并让
-    # 提示词明确不要从里面学表达，避免学成工作汇报腔。
-    sessions = db.get_recent_agent_sessions(limit=4)
-    session_text = '\n'.join(
-        f'- {str(item.get("summary") or "")[:120]}' for item in sessions
-    )[:1000]
-
-    # 日记取最近三天，每天取结尾（最新内容）
-    diary_text = ''
-    try:
-        from core.free_context import DIARY_DIR
-        today = datetime.now().date()
-        parts = []
-        for offset in range(3):
-            day = today - timedelta(days=offset)
-            path = DIARY_DIR / f'{day.isoformat()}.md'
-            if path.is_file():
-                parts.append(f'## {day}\n{path.read_text(encoding="utf-8")[-1500:]}')
-        diary_text = '\n\n'.join(parts)
-    except OSError:
-        diary_text = ''
-
-    persona = load_configured_persona(config, 1800)
+    events = [
+        row for row in db.get_recent_memory_events(limit=160)
+        if row.get('event_type') == 'reply' and row.get('outcome') == 'sent'
+        and row.get('content') and row['created_at'] >= datetime.now() - timedelta(days=7)
+    ]
+    events.sort(key=lambda row: not FEEDBACK.search(row['content']))
     return {
-        'persona': persona,
+        'persona': load_configured_persona(config, 1800).split('# 评论示例')[0],
         'observed': observed_text,
-        'own': own_text,
-        'events': event_text,
-        'sessions': session_text,
-        'diary': diary_text,
+        'events': '\n'.join(dict.fromkeys(
+            '- ' + re.sub(r'回复\s*@[^：:]+[:：]', '', row['content'][:160])
+            for row in events[:50]
+        ))[:6000],
     }
 
 
@@ -327,6 +326,37 @@ def prune_off_topic(db) -> int:
     return removed
 
 
+def prune_style_tics(db) -> int:
+    """停用把“我认 / 我记下了”当成个人说法的成长条目。"""
+    if db is None:
+        return 0
+    try:
+        items = db.get_growth_items(
+            kinds=['language', 'value', 'interaction'], limit=500
+        )
+    except Exception:  # noqa: BLE001
+        return 0
+    stale = []
+    for item in items:
+        joined = (
+            f'{item.get("title") or ""} {item.get("content") or ""} '
+            f'{item.get("example") or ""}'
+        )
+        if (_STAGED_REACTION.search(joined)
+                or any(re.search(pattern, joined) for pattern in _TIC_PATTERNS)):
+            stale.append(item['id'])
+    if not stale:
+        return 0
+    try:
+        removed = db.disable_growth_items(stale)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f'停用表态套话条目失败: {exc}')
+        return 0
+    if removed:
+        logger.info(f'🧹 停用表态套话类成长条目 {removed} 条')
+    return removed
+
+
 def _is_life_item(item: Dict[str, Any]) -> bool:
     """这条内容是否属于生活常识/待人接物，而不是专业情报。"""
     text = (
@@ -355,7 +385,7 @@ async def learn(
         return {'skipped': 'interval', 'last_learned': last.isoformat()}
 
     material = _learning_material(db, config)
-    if not material['observed'] and not material['events'] and not material['diary']:
+    if not material['observed'] and not material['events']:
         return {'skipped': 'no-material'}
 
     existing = _existing_titles(db)
@@ -373,12 +403,10 @@ async def learn(
         f'# 已经知道的条目（不要重复）\n' + '\n'.join(existing[:80]) + '\n\n'
         f'# 最近在 B 站看到的公开评论（主要学他们怎么说话，不学内容）\n'
         f'{material["observed"]}\n\n'
-        f'# 她最近发过的内容（看她自己的口头禅和毛病）\n{material["own"]}\n\n'
-        f'# 最近的互动（对方原话 → 她的回复）\n{material["events"]}\n\n'
-        f'# 最近的日记（只取日常和心情，不取工作内容）\n{material["diary"]}\n\n'
-        f'# 最近的运行总结（仅供参考，不要从里面学表达方式）\n'
-        f'{material["sessions"]}\n\n'
-        '请只输出 JSON。'
+        f'# 公开互动中网友的发言（优先关注误解和反馈）\n{material["events"]}\n\n'
+        '长期参考比例：日常说法35%、接梗和分寸25%、生活常识20%、兴趣审美10%、'
+        '纠错10%。不为凑比例编造。单人偏好不推广，未经验证的猜测、玩笑不当作常识。'
+        '不要照搬例句，只提取适用场景和方法。请只输出 JSON。'
     )
     response = await ai_client.chat(
         [
@@ -390,10 +418,12 @@ async def learn(
     )
     items = parse_items(response or '')
     for item in items:
+        if f"{item['kind']}:{item['title']}" in before:
+            continue
         try:
             db.upsert_growth_item(
                 item['kind'], item['title'], item['content'],
-                item.get('example', ''), source='online', weight=100,
+                '', source='public_chat', weight=75,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f'保存成长条目失败: {exc}')
@@ -406,6 +436,10 @@ async def learn(
         off_topic = prune_off_topic(db)
     except Exception:  # noqa: BLE001
         off_topic = 0
+    try:
+        style_tics = prune_style_tics(db)
+    except Exception:  # noqa: BLE001
+        style_tics = 0
     _render_growth_file(db)
     _write_state({
         'last_learned': datetime.now().isoformat(),
@@ -414,13 +448,15 @@ async def learn(
     })
     logger.info(
         f'🧬 在线学习完成：新增 {added} 条，衰减 {decayed} 条，'
-        f'清理 {pruned} 条，停用跑偏 {off_topic} 条'
+        f'清理 {pruned} 条，停用跑偏 {off_topic} 条，'
+        f'停用表态套话 {style_tics} 条'
     )
     return {
         'added': added,
         'decayed': decayed,
         'pruned': pruned,
         'off_topic': off_topic,
+        'style_tics': style_tics,
         'items': items,
         'last_learned': datetime.now().isoformat(),
     }
@@ -453,7 +489,7 @@ def _render_growth_file(db) -> None:
         logger.debug(f'写入成长档案失败: {exc}')
 
 
-def render_growth_context(db, config) -> str:
+def render_growth_context(db, config, *, topic=None) -> str:
     """把成长档案压缩成可放进系统提示的一段文字。
 
     按类分配预算：语言和接话经验优先，知识类最多两条——否则一屏知识会把
@@ -464,9 +500,40 @@ def render_growth_context(db, config) -> str:
     max_chars = max(600, int(config.get('evolution.max_context_chars', 2400)))
     sections = []
     used_total = 0
+    terms = set(re.findall(r'(?=([\u4e00-\u9fff]{2}))', (topic or '')[:500]))
+    terms -= {'回复', '这个', '那个', '什么', '就是', '怎么', '不是', '可以', '自己'}
+
+    def relevance(item):
+        return sum(term in item['title'] for term in terms)
+
     for kind in CONTEXT_ORDER:
+        if topic is not None and kind not in ('language', 'interaction', 'knowledge'):
+            continue
         try:
-            group = db.get_growth_items(kinds=[kind], limit=CONTEXT_LIMITS[kind])
+            group = db.get_growth_items(kinds=[kind], limit=40)
+            group = [item for item in group if not _STAGED_REACTION.search(
+                f"{item['title']} {item.get('content', '')} {item.get('example', '')}"
+            )]
+            group = [item for item in group if not (
+                item.get('source') in ('online', 'public_chat')
+                and item.get('last_seen_at')
+                and item['last_seen_at'] < datetime.now() - timedelta(days=30)
+            )]
+            if kind == 'language':
+                folded_topic = (topic or '').casefold()
+                if topic is None:
+                    group = [item for item in group if item.get('source') != 'community_glossary']
+                else:
+                    group = [
+                        item for item in group
+                        if item.get('source') == 'community_glossary'
+                        and any(alias in folded_topic for alias in item['title'].casefold().split('='))
+                    ][:2]
+            if kind == 'interaction':
+                group = [item for item in group if not re.search(
+                    r'(?:记性|记忆|还记得).{0,8}(?:别答|别回答|反问|转移)',
+                    item['title'],
+                )]
         except Exception:  # noqa: BLE001
             group = []
         if not group:
@@ -476,12 +543,16 @@ def render_growth_context(db, config) -> str:
             life = [item for item in group if _is_life_item(item)]
             other = [item for item in group if item not in life]
             group = life + other
+        if topic is not None and kind != 'language':
+            group = sorted((item for item in group if relevance(item)), key=relevance, reverse=True)[:2]
         budget = KIND_CHAR_BUDGETS[kind]
         section = [f'## {KIND_TITLES[kind]}']
         used = 0
         for item in group[:CONTEXT_LIMITS[kind]]:
             line = f'- {item["title"]}：{item["content"]}'
-            if item['example'] and kind == 'language':
+            if item.get('source') in ('online', 'public_chat'):
+                line += '（网友经验，未核实）'
+            if item['example'] and kind == 'language' and item.get('source') != 'public_chat':
                 line += f'（例：{item["example"]}）'
             if used + len(line) > budget:
                 continue
